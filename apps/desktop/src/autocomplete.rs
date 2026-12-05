@@ -523,6 +523,13 @@ impl SchemaCache {
         table_bytes + db_bytes + schema_bytes
     }
 
+    /// 清除某个连接的表/库/schema 缓存（DDL 之后调用，避免补全继续提示旧表/旧列）。
+    pub fn clear_connection(&mut self, connection_id: &str) {
+        self.tables.retain(|key, _| key.connection != connection_id);
+        self.databases.remove(connection_id);
+        self.schemas.remove(connection_id);
+    }
+
     /// Clear all cached tables.
     pub fn clear(&mut self) {
         self.tables.clear();

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use core_domain::{MongoValue, QueryCellValue, QueryResult};
+use core_domain::{DatabaseKind, MongoValue, QueryCellValue, QueryResult};
 use csv::QuoteStyle;
 use rust_xlsxwriter::Workbook;
 use std::path::Path;
@@ -51,6 +51,7 @@ impl ExportService {
                 match row.get(col_name) {
                     Some(val) => {
                         let text = val.display_text();
+                        let text = text.as_ref();
                         // 尝试解析数字；长整型无法无损写入 f64 时回退为文本，保留精度
                         if val.is_null() {
                             worksheet.write_string(r, col as u16, "")?;
@@ -68,29 +69,43 @@ impl ExportService {
         Ok(())
     }
 
-    pub fn export_query_result_sql(&self, result: &QueryResult, table_name: &str, path: impl AsRef<Path>) -> Result<()> {
+    /// 导出查询结果为 SQL。`db_kind` 决定标识符引号与字符串转义规则。
+    ///
+    /// `QueryCellValue` 不携带列类型，因此所有文本一律加引号；按内容猜测数字
+    /// 会把 `'007'`、`'123-456'` 导出成数字或表达式。
+    pub fn export_query_result_sql(
+        &self,
+        result: &QueryResult,
+        table_name: &str,
+        db_kind: DatabaseKind,
+        path: impl AsRef<Path>,
+    ) -> Result<()> {
         use std::io::Write;
         let mut file = std::fs::File::create(path)?;
         writeln!(file, "-- Exported table: {table_name}")?;
         writeln!(file, "-- Rows: {}", result.rows.len())?;
         writeln!(file)?;
-        let col_list = result.columns.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
+        let col_list = result
+            .columns
+            .iter()
+            .map(|column| sql_dump::quote_ident(column, db_kind))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let quoted_table = sql_dump::quote_ident(table_name, db_kind);
         for row in &result.rows {
-            let values = result.columns.iter().map(|c| {
-                match row.get(c) {
-                    Some(val) if !val.is_null() => {
-                        let text = val.display_text();
-                        // 数字直接输出，字符串转义
-                        if text.parse::<f64>().is_ok() {
-                            text.to_string()
-                        } else {
-                            format!("'{}'", text.replace('\'', "''"))
-                        }
-                    }
+            let values = result
+                .columns
+                .iter()
+                .map(|column| match row.get(column) {
+                    Some(val) if !val.is_null() => match val.binary_bytes() {
+                        Some(bytes) => sql_dump::binary_literal(bytes, db_kind),
+                        None => sql_dump::quote_literal(val.display_text().as_ref(), db_kind),
+                    },
                     _ => "NULL".to_string(),
-                }
-            }).collect::<Vec<_>>().join(", ");
-            writeln!(file, "INSERT INTO `{table_name}` ({col_list}) VALUES ({values});")?;
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(file, "INSERT INTO {quoted_table} ({col_list}) VALUES ({values});")?;
         }
         Ok(())
     }
@@ -101,7 +116,7 @@ impl ExportService {
         writeln!(file, "// Collection: {collection}")?;
         writeln!(file, "// Rows: {}", result.rows.len())?;
         writeln!(file)?;
-        writeln!(file, "db.{collection}.insertMany([")?;
+        writeln!(file, "db.getCollection({}).insertMany([", json_string(collection))?;
         let mongo_types = &result.mongo_types;
         for (i, row) in result.rows.iter().enumerate() {
             writeln!(file, "  {{")?;
@@ -112,7 +127,7 @@ impl ExportService {
                     _ => "null".to_string(),
                 };
                 let comma = if j < result.columns.len() - 1 { "," } else { "" };
-                writeln!(file, "    \"{}\": {}{}", col, value, comma)?;
+                writeln!(file, "    {}: {}{}", json_string(col), value, comma)?;
             }
             let comma = if i < result.rows.len() - 1 { "," } else { "" };
             writeln!(file, "  }}{}", comma)?;
@@ -122,25 +137,38 @@ impl ExportService {
     }
 }
 
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
 fn mongo_export_literal(value: &QueryCellValue, mongo_type: Option<MongoValue>) -> String {
     match value {
         QueryCellValue::Null => "null".into(),
+        QueryCellValue::Bytes(bytes) => {
+            format!("HexData(\"{}\")", hex::encode(bytes))
+        }
         QueryCellValue::Text(text) => {
             if text.is_empty() {
                 "\"\"".into()
             } else {
                 match mongo_type {
-                    Some(MongoValue::ObjectId) => format!("ObjectId(\"{}\")", text),
-                    Some(MongoValue::DateTime) => format!("ISODate(\"{}\")", text),
+                    Some(MongoValue::ObjectId) => format!("ObjectId({})", json_string(text)),
+                    Some(MongoValue::DateTime) => format!("ISODate({})", json_string(text)),
                     Some(MongoValue::Timestamp) => text.clone(),
-                    Some(MongoValue::Decimal128) => format!("NumberDecimal(\"{}\")", text),
-                    Some(MongoValue::Binary) => format!("HexData(\"{}\")", text),
+                    Some(MongoValue::Decimal128) => {
+                        format!("NumberDecimal({})", json_string(text))
+                    }
+                    Some(MongoValue::Binary) => format!("HexData({})", json_string(text)),
                     Some(MongoValue::RegularExpression) => text.clone(),
                     None => {
-                        if text.parse::<f64>().is_ok() || text == "true" || text == "false" {
+                        // 严格 JSON 数字才原样输出，避免 `007` / `1x` 生成非法 JS
+                        let is_number = serde_json::from_str::<serde_json::Value>(text)
+                            .map(|value| value.is_number())
+                            .unwrap_or(false);
+                        if is_number || text == "true" || text == "false" {
                             text.to_string()
                         } else {
-                            format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+                            json_string(text)
                         }
                     }
                 }
@@ -182,6 +210,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant)] // 这里就是要验证 3.14 这类普通小数
     fn xlsx_small_integer_and_decimal_stay_numeric() {
         assert_eq!(xlsx_lossless_number("42"), Some(42.0));
         assert_eq!(xlsx_lossless_number("-123"), Some(-123.0));

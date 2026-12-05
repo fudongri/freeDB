@@ -5,6 +5,7 @@ mod autocomplete;
 mod fold;
 mod icon;
 mod saved_query_tree;
+mod sql_text;
 
 use app::DesktopApp;
 use app_services::AppServices;

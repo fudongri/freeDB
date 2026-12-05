@@ -304,6 +304,11 @@ pub struct QueryExecution {
 pub enum QueryCellValue {
     Null,
     Text(String),
+    /// 二进制列（BLOB/BYTEA/GEOMETRY 等）的原始字节。
+    ///
+    /// 不能用 `String::from_utf8_lossy` 转成文本：那会把非 UTF-8 内容替换成
+    /// U+FFFD，后续导出/复制出去的数据就永久损坏了。
+    Bytes(Vec<u8>),
 }
 
 impl QueryCellValue {
@@ -311,13 +316,16 @@ impl QueryCellValue {
         match self {
             Self::Null => None,
             Self::Text(value) => Some(value.as_str()),
+            // 二进制列不是文本，编辑/作为文本使用的地方必须显式处理
+            Self::Bytes(_) => None,
         }
     }
 
-    pub fn display_text(&self) -> &str {
+    pub fn display_text(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            Self::Null => "(NULL)",
-            Self::Text(value) => value.as_str(),
+            Self::Null => std::borrow::Cow::Borrowed("(NULL)"),
+            Self::Text(value) => std::borrow::Cow::Borrowed(value.as_str()),
+            Self::Bytes(bytes) => std::borrow::Cow::Owned(format!("0x{}", hex::encode(bytes))),
         }
     }
 
@@ -327,6 +335,18 @@ impl QueryCellValue {
 
     pub fn is_empty_text(&self) -> bool {
         matches!(self, Self::Text(value) if value.is_empty())
+    }
+
+    /// 是否为二进制值（结果网格里应禁止直接编辑）
+    pub fn is_binary(&self) -> bool {
+        matches!(self, Self::Bytes(_))
+    }
+
+    pub fn binary_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
     }
 }
 
@@ -359,6 +379,12 @@ pub enum MongoValue {
     RegularExpression,
 }
 
+/// 交互式查询单次返回的最大行数。
+///
+/// 编辑器里的 `SELECT * FROM 大表` 可能把几百万行塞进内存；驱动在收集到这个
+/// 行数后停止保存并在 `QueryResult.message` 里说明。导出/预览走独立路径，不受限制。
+pub const MAX_QUERY_ROWS: usize = 20_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,
@@ -369,6 +395,10 @@ pub struct QueryResult {
     /// MongoDB 单元格的真实 BSON 类型，按 (行号, 列名) 索引。
     #[serde(default)]
     pub mongo_types: std::collections::HashMap<(usize, String), MongoValue>,
+    /// Shell 里 `use <db>` 生效后的目标库。执行层据此更新后续语句与标签页的库，
+    /// 不能只返回一句"已切换"却继续打到旧库。
+    #[serde(default)]
+    pub switched_database: Option<String>,
 }
 
 impl QueryResult {
@@ -380,8 +410,34 @@ impl QueryResult {
             elapsed_ms: 0,
             message: Some(message.into()),
             mongo_types: std::collections::HashMap::new(),
+            switched_database: None,
         }
     }
+}
+
+/// 让结果列名唯一：重名列依次追加 `_2`、`_3` 后缀。
+///
+/// `QueryResult.rows` 以列名为 key，JOIN 查询的 `SELECT u.id, o.id` 会让两列
+/// 互相覆盖、只留下后一个值。驱动在构建结果前统一调用本函数，保证行数据不丢。
+pub fn unique_column_names(columns: &[String]) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut result = Vec::with_capacity(columns.len());
+    for name in columns {
+        if used.insert(name.clone()) {
+            result.push(name.clone());
+            continue;
+        }
+        let mut suffix = 2;
+        loop {
+            let candidate = format!("{name}_{suffix}");
+            if used.insert(candidate.clone()) {
+                result.push(candidate);
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,6 +562,25 @@ pub type AppResult<T> = Result<T, AppError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_column_names_keeps_every_value() {
+        let columns = vec![
+            "id".to_string(),
+            "name".to_string(),
+            "id".to_string(),
+            "id_2".to_string(),
+        ];
+        assert_eq!(
+            unique_column_names(&columns),
+            vec!["id", "name", "id_2", "id_2_2"]
+        );
+        assert_eq!(
+            unique_column_names(&["a".to_string(), "a".to_string(), "a".to_string()]),
+            vec!["a", "a_2", "a_3"]
+        );
+        assert!(unique_column_names(&[]).is_empty());
+    }
 
     #[test]
     fn build_profile_from_input() {

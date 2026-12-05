@@ -7,6 +7,9 @@ pub enum ConnectionHandle {
     Postgres {
         client: tokio_postgres::Client,
         connection: tokio::task::JoinHandle<()>,
+        /// 连接绑定到的数据库。PostgreSQL 连接不能跨库，用于校验调用方
+        /// 请求的数据库是否与连接一致，避免把语句静默发到默认库。
+        database: String,
     },
     MySql {
         conn: mysql_async::Conn,
@@ -17,6 +20,9 @@ pub enum ConnectionHandle {
     },
     Sqlite {
         conn: std::sync::Arc<tokio::sync::Mutex<rusqlite::Connection>>,
+        /// 用于从任意线程中断正在执行的 SQLite 语句。
+        /// 丢弃 Future 不会停止 blocking 任务，必须显式 interrupt。
+        interrupt: std::sync::Arc<rusqlite::InterruptHandle>,
     },
 }
 
@@ -31,6 +37,14 @@ impl ConnectionHandle {
 
     pub fn is_sqlite(&self) -> bool {
         matches!(self, Self::Sqlite { .. })
+    }
+
+    /// 中断当前连接上正在执行的语句。仅 SQLite 支持（无法跨线程关闭 FD），
+    /// 其它数据库由调用方通过丢弃连接/关闭 socket 处理。
+    pub fn interrupt(&self) {
+        if let Self::Sqlite { interrupt, .. } = self {
+            interrupt.interrupt();
+        }
     }
 }
 

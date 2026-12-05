@@ -281,7 +281,7 @@ impl DatabaseDriver for MongoDbDriver {
             .await
             .map_err(map_mongo_error)?;
 
-        let (columns, rows, mongo_types) = collect_cursor(&mut cursor).await?;
+        let (columns, rows, mongo_types, _) = collect_cursor(&mut cursor, None).await?;
 
         Ok(QueryResult {
             columns,
@@ -290,6 +290,7 @@ impl DatabaseDriver for MongoDbDriver {
             elapsed_ms: start.elapsed().as_millis(),
             message: None,
             mongo_types,
+            switched_database: None,
         })
     }
 
@@ -301,6 +302,9 @@ impl DatabaseDriver for MongoDbDriver {
         let (client, cur_db) = mongo_client_db(handle)?;
         let db_name = execution.database.as_deref().unwrap_or(&cur_db);
         let sql = execution.sql.trim();
+        // `use <db>` 必须由执行层写回会话/标签页，否则用户以为切了库、
+        // 后续 deleteMany/updateMany 仍会打到原库。
+        let switched_database = parse_use_target(sql);
         let start = Instant::now();
 
         let result = execute_mongo_command(client, db_name, sql).await?;
@@ -314,6 +318,7 @@ impl DatabaseDriver for MongoDbDriver {
             elapsed_ms: elapsed,
             message: result.3,
             mongo_types: result.4,
+            switched_database,
         })
     }
 
@@ -433,7 +438,7 @@ impl DatabaseDriver for MongoDbDriver {
         let start = Instant::now();
         let mut cursor = coll.find(doc! {}).await.map_err(map_mongo_error)?;
 
-        let (columns, rows, mongo_types) = collect_cursor(&mut cursor).await?;
+        let (columns, rows, mongo_types, _) = collect_cursor(&mut cursor, None).await?;
 
         Ok(QueryResult {
             columns,
@@ -442,6 +447,7 @@ impl DatabaseDriver for MongoDbDriver {
             elapsed_ms: start.elapsed().as_millis(),
             message: None,
             mongo_types,
+            switched_database: None,
         })
     }
 
@@ -583,7 +589,7 @@ async fn execute_mongo_command(
     db_name: &str,
     input: &str,
 ) -> AppResult<(Vec<String>, Vec<BTreeMap<String, QueryCellValue>>, Option<u64>, Option<String>, HashMap<(usize, String), MongoValue>)> {
-    let t_cmd = std::time::Instant::now();
+    let _t_cmd = std::time::Instant::now();
     let input = strip_comments(input);
     let lower = input.to_lowercase();
 
@@ -683,8 +689,13 @@ async fn execute_mongo_command(
                     .await
                     .map_err(map_mongo_error)?;
                 tracing::info!("[MongoDB] find 执行耗时: {}ms", t0.elapsed().as_millis());
-                let (columns, rows, mongo_types) = collect_cursor(&mut cursor).await?;
-                let msg = Some(tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string()));
+                let (columns, rows, mongo_types, truncated) =
+                    collect_cursor(&mut cursor, Some(core_domain::MAX_QUERY_ROWS)).await?;
+                let msg = Some(if truncated {
+                    tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS).to_string()
+                } else {
+                    tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string())
+                });
                 Ok((columns, rows, None, msg, mongo_types))
             }
             "findOne" => {
@@ -717,12 +728,17 @@ async fn execute_mongo_command(
                     .await
                     .map_err(map_mongo_error)?;
                 tracing::info!("[MongoDB] aggregate 执行耗时: {}ms", t0.elapsed().as_millis());
-                let (columns, rows, mongo_types) = collect_cursor(&mut cursor).await?;
-                let msg = Some(tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string()));
+                let (columns, rows, mongo_types, truncated) =
+                    collect_cursor(&mut cursor, Some(core_domain::MAX_QUERY_ROWS)).await?;
+                let msg = Some(if truncated {
+                    tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS).to_string()
+                } else {
+                    tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string())
+                });
                 Ok((columns, rows, None, msg, mongo_types))
             }
             "count" | "countDocuments" => {
-                let filter = parse_single_doc(&parsed.args).unwrap_or_default();
+                let filter = parse_single_doc(&parsed.args)?;
                 let count = coll
                     .count_documents(filter)
                     .await
@@ -739,7 +755,7 @@ async fn execute_mongo_command(
                 // distinct("field", filter)
                 let field = parse_string_arg(&parsed.args)
                     .ok_or_else(|| AppError::Validation("distinct requires a field name".into()))?;
-                let filter = parse_second_doc_arg(&parsed.args).unwrap_or_default();
+                let filter = parse_second_doc_arg(&parsed.args)?;
                 let result = coll
                     .distinct(field, filter)
                     .await
@@ -766,8 +782,12 @@ async fn execute_mongo_command(
                 ))
             }
             "insertOne" => {
-                let doc = parse_single_doc(&parsed.args)
-                    .ok_or_else(|| AppError::Validation(tr!("insertOne 需要一个文档参数").into()))?;
+                if parsed.args.trim().is_empty() {
+                    return Err(AppError::Validation(
+                        tr!("insertOne 需要一个文档参数").into(),
+                    ));
+                }
+                let doc = parse_single_doc(&parsed.args)?;
                 let result = coll
                     .insert_one(doc)
                     .await
@@ -805,7 +825,7 @@ async fn execute_mongo_command(
                 ))
             }
             "deleteOne" => {
-                let filter = parse_single_doc(&parsed.args).unwrap_or_default();
+                let filter = parse_single_doc_required(&parsed.args, "deleteOne")?;
                 let result = coll
                     .delete_one(filter)
                     .await
@@ -819,7 +839,7 @@ async fn execute_mongo_command(
                 ))
             }
             "deleteMany" => {
-                let filter = parse_single_doc(&parsed.args).unwrap_or_default();
+                let filter = parse_single_doc_required(&parsed.args, "deleteMany")?;
                 let result = coll
                     .delete_many(filter)
                     .await
@@ -837,7 +857,7 @@ async fn execute_mongo_command(
                 if parts.len() < 2 {
                     return Err(AppError::Validation(tr!("updateOne 需要 filter 和 update 两个参数").into()));
                 }
-                let filter = parse_jsonish_doc(parts[0])?;
+                let filter = parse_single_doc_required(parts[0], "updateOne")?;
                 let update = parse_jsonish_doc(parts[1])?;
                 let result = coll
                     .update_one(filter, update)
@@ -856,7 +876,7 @@ async fn execute_mongo_command(
                 if parts.len() < 2 {
                     return Err(AppError::Validation(tr!("updateMany 需要 filter 和 update 两个参数").into()));
                 }
-                let filter = parse_jsonish_doc(parts[0])?;
+                let filter = parse_single_doc_required(parts[0], "updateMany")?;
                 let update = parse_jsonish_doc(parts[1])?;
                 let result = coll
                     .update_many(filter, update)
@@ -911,10 +931,15 @@ async fn execute_mongo_command(
             }
             "createIndex" => {
                 let parts: Vec<_> = split_top_level_args(&parsed.args);
-                let keys = parse_jsonish_doc(parts[0].clone())?;
+                let Some(first) = parts.first() else {
+                    return Err(AppError::Validation(
+                        tr!("createIndex 需要索引键参数").to_string(),
+                    ));
+                };
+                let keys = parse_jsonish_doc(first)?;
                 let mut model_doc = doc! { "key": keys };
                 if parts.len() >= 2 {
-                    let opts = parse_jsonish_doc(parts[1].clone())?;
+                    let opts = parse_jsonish_doc(parts[1])?;
                     for (k, v) in opts { model_doc.insert(k, v); }
                 }
                 let model: IndexModel = mongodb::bson::from_document(model_doc)
@@ -960,7 +985,7 @@ async fn execute_mongo_command(
                 let mut cursor = coll.list_indexes()
                     .await
                     .map_err(map_mongo_error)?;
-                let mut columns = vec!["name".to_string(), "keys".to_string(), "options".to_string()];
+                let columns = vec!["name".to_string(), "keys".to_string(), "options".to_string()];
                 let mut rows = Vec::new();
                 while cursor.advance().await.map_err(map_mongo_error)? {
                     let doc = cursor.current();
@@ -986,9 +1011,9 @@ async fn execute_mongo_command(
                 if parts.is_empty() {
                     return Err(AppError::Validation(tr!("replaceOne 需要 filter 参数").into()));
                 }
-                let filter = parse_jsonish_doc(parts[0].clone())?;
+                let filter = parse_single_doc_required(parts[0], "replaceOne")?;
                 let replacement = if parts.len() >= 2 {
-                    parse_jsonish_doc(parts[1].clone())?
+                    parse_jsonish_doc(parts[1])?
                 } else {
                     return Err(AppError::Validation(tr!("replaceOne 需要 replacement 参数").into()));
                 };
@@ -1009,8 +1034,8 @@ async fn execute_mongo_command(
                 if parts.len() < 2 {
                     return Err(AppError::Validation(tr!("findOneAndUpdate 需要 filter 和 update 两个参数").into()));
                 }
-                let filter = parse_jsonish_doc(parts[0].clone())?;
-                let update = parse_jsonish_doc(parts[1].clone())?;
+                let filter = parse_jsonish_doc(parts[0])?;
+                let update = parse_jsonish_doc(parts[1])?;
                 let result = coll
                     .find_one_and_update(filter, update)
                     .await
@@ -1029,7 +1054,7 @@ async fn execute_mongo_command(
                 }
             }
             "findOneAndDelete" => {
-                let filter = parse_single_doc(&parsed.args).unwrap_or_default();
+                let filter = parse_single_doc(&parsed.args)?;
                 let result = coll
                     .find_one_and_delete(filter)
                     .await
@@ -1052,8 +1077,8 @@ async fn execute_mongo_command(
                 if parts.len() < 2 {
                     return Err(AppError::Validation(tr!("findOneAndReplace 需要 filter 和 replacement 两个参数").into()));
                 }
-                let filter = parse_jsonish_doc(parts[0].clone())?;
-                let replacement = parse_jsonish_doc(parts[1].clone())?;
+                let filter = parse_jsonish_doc(parts[0])?;
+                let replacement = parse_jsonish_doc(parts[1])?;
                 let result = coll
                     .find_one_and_replace(filter, &replacement)
                     .await
@@ -1299,22 +1324,50 @@ fn parse_pipeline(args: &str) -> AppResult<Vec<Document>> {
     Ok(pipeline)
 }
 
-fn parse_single_doc(args: &str) -> Option<Document> {
+/// 解析第一个文档参数。
+///
+/// 必须区分「没有参数」（返回空文档，Mongo Shell 语义）和「参数解析失败」：
+/// 后者一旦被当成空文档，`deleteMany` 会删除整个集合，因此这里返回错误。
+fn parse_single_doc(args: &str) -> AppResult<Document> {
     let trimmed = args.trim();
     if trimmed.is_empty() {
-        return Some(doc! {});
+        return Ok(doc! {});
     }
     // 取第一个参数
-    let first = split_top_level_args(trimmed).into_iter().next()?;
-    parse_jsonish_doc(first).ok()
+    let first = split_top_level_args(trimmed)
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Validation(tr!("缺少文档参数").into()))?;
+    parse_jsonish_doc(first).map_err(|e| AppError::Validation(tr!("参数解析失败: {}", e).into()))
 }
 
-fn parse_second_doc_arg(args: &str) -> Option<Document> {
+/// 解析必需的文档参数。
+///
+/// 与 `parse_single_doc` 不同，参数缺失时直接报错：Mongo Shell 中
+/// `deleteMany()` / `updateOne()` 漏写过滤器会抛 TypeError，
+/// 一旦退化成空文档，`deleteMany({})` 会清空整个集合。
+fn parse_single_doc_required(args: &str, op_name: &str) -> AppResult<Document> {
+    if args.trim().is_empty() {
+        return Err(AppError::Validation(
+            tr!(
+                "{} 需要过滤条件参数；如需匹配全部记录请显式传入 {}",
+                op_name,
+                "{}"
+            )
+            .into(),
+        ));
+    }
+    parse_single_doc(args)
+}
+
+/// 解析第二个文档参数；没有第二个参数时返回空文档（如 distinct 的 filter）。
+fn parse_second_doc_arg(args: &str) -> AppResult<Document> {
     let parts = split_top_level_args(args.trim());
     if parts.len() >= 2 {
-        parse_jsonish_doc(parts[1]).ok()
+        parse_jsonish_doc(parts[1])
+            .map_err(|e| AppError::Validation(tr!("参数解析失败: {}", e).into()))
     } else {
-        Some(doc! {})
+        Ok(doc! {})
     }
 }
 
@@ -1371,14 +1424,22 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
     parts
 }
 
+/// 解析 `use <db>`，返回目标库名。
+fn parse_use_target(sql: &str) -> Option<String> {
+    sql.get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("use "))
+        .map(|_| sql[4..].trim().trim_end_matches(';').trim().to_string())
+        .filter(|target| !target.is_empty())
+}
+
 /// 解析类 JSON（支持 Mongo Shell 语法：单引号、无引号键、尾逗号、ObjectId(...)、ISODate(...) 等）
 fn parse_jsonish_doc(input: &str) -> AppResult<Document> {
     let preprocessed = preprocess_mongo_json(input);
     let value: serde_json::Value = serde_json::from_str(&preprocessed)
         .map_err(|e| AppError::Query(tr!("JSON 解析错误: {}").replace("{}", &e.to_string())))?;
-    match mongodb::bson::to_bson(&value)
-        .map_err(|e| AppError::Query(tr!("BSON 转换错误: {}").replace("{}", &e.to_string())))?
-    {
+    // 必须走扩展 JSON 转换：serde 的 to_bson 会把 {"$oid": ...} 当成普通子文档，
+    // 导致 ObjectId/ISODate/NumberDecimal 字面量静默变成嵌套文档。
+    match json_value_to_bson(value) {
         Bson::Document(doc) => Ok(doc),
         other => Ok(doc! { "_value": other }),
     }
@@ -1765,7 +1826,13 @@ use core_domain::MongoValue;
 
 async fn collect_cursor(
     cursor: &mut mongodb::Cursor<Document>,
-) -> AppResult<(Vec<String>, Vec<BTreeMap<String, QueryCellValue>>, HashMap<(usize, String), MongoValue>)> {
+    max_rows: Option<usize>,
+) -> AppResult<(
+    Vec<String>,
+    Vec<BTreeMap<String, QueryCellValue>>,
+    HashMap<(usize, String), MongoValue>,
+    bool,
+)> {
     let t0 = std::time::Instant::now();
     let mut columns = Vec::new();
     let mut columns_set = HashSet::new();
@@ -1773,7 +1840,14 @@ async fn collect_cursor(
     let mut mongo_types = HashMap::new();
     let mut t_fetch_total = 0u128;
     let mut t_convert_total = 0u128;
+    let mut truncated = false;
     while cursor.advance().await.map_err(map_mongo_error)? {
+        if let Some(max) = max_rows
+            && rows.len() >= max
+        {
+            truncated = true;
+            break;
+        }
         let t_fetch = std::time::Instant::now();
         let doc = cursor.deserialize_current().map_err(map_mongo_error)?;
         t_fetch_total += t_fetch.elapsed().as_micros();
@@ -1798,7 +1872,7 @@ async fn collect_cursor(
         rows.push(row);
     }
     tracing::info!("[MongoDB] collect_cursor {} 行总耗时: {}ms (网络fetch={}ms, BSON转换={}ms, {}列)", rows.len(), t0.elapsed().as_millis(), t_fetch_total / 1000, t_convert_total / 1000, columns.len());
-    Ok((columns, rows, mongo_types))
+    Ok((columns, rows, mongo_types, truncated))
 }
 
 /// 一次匹配同时返回显示值和 MongoDB 特殊类型，避免对同一值做两次模式匹配
@@ -1918,12 +1992,71 @@ mod tests {
     fn test_preprocess_number_decimal() {
         let input = r#"{balance: NumberDecimal("999.99")}"#;
         let result = preprocess_mongo_json(input);
-        eprintln!("=== Input: {} ===", input);
-        eprintln!("=== Input bytes: {:?} ===", input.as_bytes());
-        eprintln!("=== Result: {} ===", result);
-        eprintln!("=== Result bytes: {:?} ===", result.as_bytes());
         let v: serde_json::Value = serde_json::from_str(&result).expect(&format!("failed to parse: {result}"));
         assert_eq!(v["balance"]["$numberDecimal"], "999.99");
+    }
+
+    #[test]
+    fn test_parse_single_doc_distinguishes_missing_and_invalid() {
+        assert!(parse_single_doc("").is_ok());
+        assert!(parse_single_doc("{}").is_ok());
+        let doc = parse_single_doc("{name: 'x'}").expect("合法的 filter 应解析成功");
+        assert_eq!(doc.get_str("name").unwrap(), "x");
+        // 少括号 / 非法值必须报错；一旦退化成空过滤器，deleteMany 会清空整个集合
+        assert!(parse_single_doc("{name: 'x'").is_err());
+        assert!(parse_single_doc("{a: 1x}").is_err());
+    }
+
+    #[test]
+    fn test_parse_single_doc_required_rejects_missing_filter() {
+        let err = parse_single_doc_required("", "deleteMany").expect_err("缺少过滤器必须报错");
+        match err {
+            AppError::Validation(msg) => {
+                assert!(msg.contains("deleteMany"), "错误信息应包含操作名: {msg}");
+                assert!(msg.contains("{}"), "错误信息应提示显式传入空文档: {msg}");
+            }
+            other => panic!("应返回 Validation，实际: {other:?}"),
+        }
+        // 显式传入 {} 是合法用法（匹配全部记录），必须放行
+        let doc = parse_single_doc_required("{}", "deleteMany").expect("显式空文档应允许");
+        assert!(doc.is_empty(), "{{}} 应解析为空文档");
+        // 参数解析失败仍保留原有错误
+        assert!(parse_single_doc_required("{a: 1x}", "deleteMany").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_mutating_commands_require_arguments() {
+        // 不依赖真实 MongoDB：参数校验在发起任何网络操作之前完成。
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .expect("仅构造客户端，不应需要可用服务端");
+        let cases = [
+            "db.c.deleteOne()",
+            "db.c.deleteMany()",
+            "db.c.updateOne()",
+            "db.c.updateMany()",
+            "db.c.replaceOne()",
+            "db.c.updateOne({name: 'x'})",
+            "db.c.updateMany({name: 'x'})",
+            "db.c.replaceOne({name: 'x'})",
+            "db.c.createIndex()",
+        ];
+        for input in cases {
+            let err = execute_mongo_command(&client, "test", input)
+                .await
+                .expect_err("缺少参数时必须报错");
+            assert!(
+                matches!(err, AppError::Validation(_)),
+                "{input} 应返回 Validation，实际: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_second_doc_arg() {
+        assert!(parse_second_doc_arg("'field'").is_ok());
+        assert!(parse_second_doc_arg("'field', {a: 1}").is_ok());
+        assert!(parse_second_doc_arg("'field', {a: 1").is_err());
     }
 
     #[test]
@@ -1938,7 +2071,6 @@ mod tests {
     fn test_preprocess_full_document() {
         let input = r#"{name: "测试用户", age: 25, balance: NumberDecimal("999.99"), isActive: true, createdAt: new Date(), hobbies: ["coding", "reading"], address: {city: "北京", district: "海淀"}}"#;
         let result = preprocess_mongo_json(input);
-        eprintln!("=== Result: {} ===", result);
         let v: serde_json::Value = serde_json::from_str(&result).expect("failed to parse JSON");
         assert_eq!(v["name"], "测试用户", "name mismatch");
         assert_eq!(v["age"], 25, "age mismatch");
@@ -1980,5 +2112,36 @@ mod tests {
         assert!(names.contains("profile.stats.score"));
         assert!(names.contains("tags"));
         assert!(names.contains("tags.label"));
+    }
+
+    /// 扩展 JSON 字面量必须落成真实 BSON 类型。
+    /// 走 serde 的 to_bson 时它们会变成 {"$oid": ...} 这样的嵌套子文档：
+    /// 过滤静默 0 行，写入则产生损坏结构。
+    #[test]
+    fn test_parse_jsonish_doc_keeps_extended_json_types() {
+        let doc = parse_jsonish_doc(
+            r#"{_id: ObjectId("65f0a1b2c3d4e5f60718293a"), at: ISODate("2024-01-02T03:04:05Z"), price: NumberDecimal("99.90")}"#,
+        )
+        .expect("应解析成功");
+        assert!(matches!(doc.get("_id"), Some(Bson::ObjectId(_))), "ObjectId 必须保持为 ObjectId");
+        assert!(matches!(doc.get("at"), Some(Bson::DateTime(_))), "ISODate 必须保持为 DateTime");
+        assert!(matches!(doc.get("price"), Some(Bson::Decimal128(_))), "NumberDecimal 必须保持为 Decimal128");
+    }
+
+    /// 过滤条件里的 ObjectId 同样要转换，否则 find 会静默命中 0 条。
+    #[test]
+    fn test_parse_single_doc_filter_uses_object_id() {
+        let doc = parse_single_doc(r#"{_id: ObjectId("65f0a1b2c3d4e5f60718293a")}"#)
+            .expect("过滤器应解析成功");
+        assert!(matches!(doc.get("_id"), Some(Bson::ObjectId(_))));
+    }
+
+    #[test]
+    fn parse_use_target_extracts_database() {
+        assert_eq!(parse_use_target("use shop"), Some("shop".to_string()));
+        assert_eq!(parse_use_target("USE shop;"), Some("shop".to_string()));
+        assert_eq!(parse_use_target("use"), None);
+        assert_eq!(parse_use_target("use   "), None);
+        assert_eq!(parse_use_target("db.users.find({})"), None);
     }
 }

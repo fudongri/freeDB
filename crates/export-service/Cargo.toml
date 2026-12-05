@@ -8,4 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 core-domain = { path = "../core-domain" }
 csv.workspace = true
+hex.workspace = true
 rust_xlsxwriter.workspace = true
+serde_json.workspace = true

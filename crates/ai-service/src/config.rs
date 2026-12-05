@@ -22,8 +22,21 @@ impl AiConfig {
 /// 单个 AI 模型配置条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiModelEntry {
+    /// 稳定 id：API Key 以它为键存放，删除/重排模型不会导致密钥错配。
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub config: AiConfig,
+}
+
+impl AiModelEntry {
+    fn new(name: String, config: AiConfig) -> Self {
+        Self {
+            id: format!("model-{}", uuid::Uuid::new_v4()),
+            name,
+            config,
+        }
+    }
 }
 
 /// 多模型配置管理
@@ -48,7 +61,20 @@ impl AiModelStore {
     }
 
     pub fn from_json(s: &str) -> Self {
-        serde_json::from_str(s).ok().unwrap_or_default()
+        let mut store: Self = serde_json::from_str(s).unwrap_or_default();
+        store.ensure_ids();
+        store
+    }
+
+    /// 旧版本没有 id：补齐后再落盘，后续 Key 迁移到新 id 上。
+    pub fn ensure_ids(&mut self) {
+        let mut used = std::collections::HashSet::new();
+        for entry in &mut self.models {
+            if entry.id.is_empty() || !used.insert(entry.id.clone()) {
+                entry.id = format!("model-{}", uuid::Uuid::new_v4());
+                used.insert(entry.id.clone());
+            }
+        }
     }
 
     pub fn active(&self) -> Option<&AiConfig> {
@@ -56,7 +82,7 @@ impl AiModelStore {
     }
 
     pub fn add(&mut self, name: String, config: AiConfig) {
-        self.models.push(AiModelEntry { name, config });
+        self.models.push(AiModelEntry::new(name, config));
         self.active_index = self.models.len() - 1;
     }
 

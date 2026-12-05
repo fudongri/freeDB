@@ -10,6 +10,10 @@ pub struct MetadataCache {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// 元数据缓存有效期（天）：超过该时长的条目视为过期，不返回给上层，
+/// 由上层重新抓取，避免展示早已变更的表结构。
+const METADATA_TTL_DAYS: i64 = 30;
+
 #[derive(Debug, Clone)]
 pub struct CachedEntry {
     pub database: Option<String>,
@@ -78,17 +82,28 @@ impl MetadataCache {
 
     pub fn load_for_connection(&self, connection_id: &str) -> Result<Vec<CachedEntry>> {
         let conn = self.conn.lock();
+        // 只返回有效期内的条目；updated_at 由 save/merge 写成 RFC3339（UTC），
+        // 同格式字符串的字典序即时间序，可以直接在 SQL 里比较。
+        let cutoff = (Utc::now() - chrono::Duration::days(METADATA_TTL_DAYS)).to_rfc3339();
         let mut stmt = conn.prepare(
             "SELECT database_name, schema_name, table_name, is_view, columns_json
              FROM metadata_cache
-             WHERE connection_id = ?1",
+             WHERE connection_id = ?1 AND updated_at >= ?2",
         )?;
         let entries = stmt
-            .query_map(params![connection_id], |row| {
+            .query_map(params![connection_id, cutoff], |row| {
                 let columns_json: Option<String> = row.get(4)?;
-                let columns = columns_json
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default();
+                let columns = match columns_json {
+                    Some(json) => serde_json::from_str(&json).unwrap_or_else(|error| {
+                        tracing::warn!(
+                            connection_id = connection_id,
+                            error = %error,
+                            "元数据缓存列信息解析失败，按无列处理"
+                        );
+                        Vec::new()
+                    }),
+                    None => Vec::new(),
+                };
                 Ok(CachedEntry {
                     database: row.get(0)?,
                     schema: row.get(1)?,
@@ -315,11 +330,13 @@ mod tests {
                 );",
             )
             .unwrap();
+            // updated_at 必须落在缓存有效期内，否则 load 会按过期过滤掉
+            let fresh = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
             for _ in 0..100 {
                 c.execute(
                     "INSERT INTO metadata_cache (connection_id, database_name, schema_name, table_name, is_view, columns_json, updated_at)
-                     VALUES ('conn-any', 'mydb', NULL, 'users', 0, NULL, '2026-01-01T00:00:00+00:00')",
-                    [],
+                     VALUES ('conn-any', 'mydb', NULL, 'users', 0, NULL, ?1)",
+                    [&fresh],
                 )
                 .unwrap();
             }
@@ -349,11 +366,13 @@ mod tests {
                 );",
             )
             .unwrap();
+            // updated_at 必须在缓存有效期内；用递减时间构造“最新一条”
+            let now = Utc::now();
             for i in 0..10 {
                 c.execute(
                     "INSERT INTO metadata_cache (connection_id, database_name, schema_name, table_name, is_view, columns_json, updated_at)
                      VALUES ('conn-any', 'mydb', NULL, 'users', 0, '[{\"name\":\"id\"}]', ?1)",
-                    [format!("2026-01-0{}T00:00:00+00:00", i % 9 + 1)],
+                    [(now - chrono::Duration::minutes(i)).to_rfc3339()],
                 )
                 .unwrap();
             }
@@ -361,6 +380,68 @@ mod tests {
         let cache = MetadataCache::new(conn).unwrap();
         let loaded = cache.load_for_connection("conn-any").unwrap();
         assert_eq!(loaded.len(), 1, "有列重复行去重后应保留最新一条");
+    }
+
+    /// 直接写一行缓存，用于构造过期/损坏数据（绕过 save 写入的“当前时间”）。
+    fn insert_raw(
+        cache: &MetadataCache,
+        connection_id: &str,
+        table: &str,
+        columns_json: Option<&str>,
+        updated_at: &str,
+    ) {
+        let conn = cache.conn.lock();
+        conn.execute(
+            "INSERT INTO metadata_cache (connection_id, database_name, schema_name, table_name, is_view, columns_json, updated_at)
+             VALUES (?1, 'mydb', NULL, ?2, 0, ?3, ?4)",
+            params![connection_id, table, columns_json, updated_at],
+        )
+        .unwrap();
+    }
+
+    /// 超过 30 天的条目不再返回（让上层重新抓取），有效期内的正常返回。
+    #[test]
+    fn expired_entries_are_filtered_out() {
+        let cache = MetadataCache::in_memory().unwrap();
+        let now = Utc::now();
+        insert_raw(
+            &cache,
+            "conn-ttl",
+            "stale",
+            None,
+            &(now - chrono::Duration::days(40)).to_rfc3339(),
+        );
+        assert!(
+            cache.load_for_connection("conn-ttl").unwrap().is_empty(),
+            "40 天前的条目应视为过期"
+        );
+
+        insert_raw(
+            &cache,
+            "conn-ttl",
+            "fresh",
+            None,
+            &(now - chrono::Duration::days(29)).to_rfc3339(),
+        );
+        let loaded = cache.load_for_connection("conn-ttl").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].table, "fresh");
+    }
+
+    /// columns_json 损坏时只告警并按无列处理，不能 panic。
+    #[test]
+    fn corrupted_columns_json_is_treated_as_empty() {
+        let cache = MetadataCache::in_memory().unwrap();
+        insert_raw(
+            &cache,
+            "conn-bad",
+            "broken",
+            Some("{not valid json"),
+            &Utc::now().to_rfc3339(),
+        );
+        let loaded = cache.load_for_connection("conn-bad").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].columns.is_empty(), "损坏的列信息应按无列处理");
     }
 
     fn column(name: &str) -> ColumnDefinition {

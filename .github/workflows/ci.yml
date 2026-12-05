@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # 用 macOS 避免 Linux 上 eframe/egui 需要的 X11/Wayland 系统依赖
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 编译检查（含测试目标）
+        run: cargo check --workspace --all-targets
+
+      - name: 单元测试
+        run: cargo test --workspace
+
+      # 历史代码还有大量风格告警，CI 只把 correctness 级别当失败项
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness

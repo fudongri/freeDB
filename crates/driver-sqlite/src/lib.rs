@@ -32,7 +32,7 @@ async fn run_blocking<T: Send + 'static>(
 
 fn sqlite_conn(handle: &mut ConnectionHandle) -> AppResult<SharedConn> {
     match handle {
-        ConnectionHandle::Sqlite { conn } => Ok(conn.clone()),
+        ConnectionHandle::Sqlite { conn, .. } => Ok(conn.clone()),
         _ => Err(AppError::Validation("expected sqlite handle".into())),
     }
 }
@@ -79,7 +79,11 @@ impl ConnectionProvider for SqliteDriver {
             .await
             .map_err(|e| AppError::connection(format!("sqlite task panicked: {e}")))?
             .map_err(map_sqlite_error)?;
-        Ok(ConnectionHandle::Sqlite { conn: Arc::new(Mutex::new(conn)) })
+        let interrupt = Arc::new(conn.get_interrupt_handle());
+        Ok(ConnectionHandle::Sqlite {
+            conn: Arc::new(Mutex::new(conn)),
+            interrupt,
+        })
     }
 
     async fn ping(&self, handle: &mut ConnectionHandle) -> AppResult<()> {
@@ -298,7 +302,7 @@ impl DatabaseDriver for SqliteDriver {
             quote_ident(&table.table),
             limit
         );
-        query_rows(conn, &sql).await
+        query_rows(conn, &sql, None).await
     }
 
     async fn execute_sql(
@@ -308,35 +312,44 @@ impl DatabaseDriver for SqliteDriver {
     ) -> AppResult<QueryResult> {
         let conn = sqlite_conn(handle)?;
         let sql = execution.sql.trim().to_string();
-        let lower = sql.to_ascii_lowercase();
-        if lower.starts_with("select")
-            || lower.starts_with("pragma")
-            || lower.starts_with("explain")
-            || lower.starts_with("with")
-        {
-            query_rows(conn, &sql).await
-        } else {
-            // INSERT/UPDATE/DELETE/DDL
-            let conn2 = conn.clone();
-            let sql2 = sql.clone();
-            let start = Instant::now();
-            let affected = tokio::task::spawn_blocking(move || {
-                let c = conn2.blocking_lock();
-                let n = c.execute(&sql2, [])?;
-                Ok::<u64, rusqlite::Error>(n as u64)
+        let start = Instant::now();
+        // 按 prepared statement 的列元数据分派，而不是猜 SQL 前缀：
+        // INSERT ... RETURNING、以注释开头的 SELECT 用前缀判断都会误走 execute，
+        // 报 ExecuteReturnedResults。
+        let (columns, rows, affected_rows, message) =
+            tokio::task::spawn_blocking(move || {
+                let c = conn.blocking_lock();
+                let mut stmt = c.prepare(&sql)?;
+                if stmt.column_count() > 0 {
+                    let (columns, rows, truncated) =
+                        read_statement_rows(&mut stmt, Some(core_domain::MAX_QUERY_ROWS))?;
+                    let message = truncated
+                        .then(|| tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS));
+                    Ok((columns, rows, None, message))
+                } else {
+                    // 无结果集：普通 INSERT/UPDATE/DELETE/DDL，以及 PRAGMA foreign_keys=ON 这类语句
+                    drop(stmt);
+                    let affected = c.execute(&sql, [])? as u64;
+                    Ok((
+                        Vec::new(),
+                        Vec::new(),
+                        Some(affected),
+                        Some(tr!("语句执行成功").to_string()),
+                    ))
+                }
             })
             .await
             .map_err(|e| AppError::Query(format!("sqlite task panicked: {e}")))?
             .map_err(map_sqlite_error)?;
-            Ok(QueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                affected_rows: Some(affected),
-                elapsed_ms: start.elapsed().as_millis(),
-                message: Some(tr!("语句执行成功").to_string()),
-                mongo_types: HashMap::new(),
-            })
-        }
+        Ok(QueryResult {
+            columns,
+            rows,
+            affected_rows,
+            elapsed_ms: start.elapsed().as_millis(),
+            message,
+            mongo_types: HashMap::new(),
+            switched_database: None,
+        })
     }
 
     async fn apply_table_changes(
@@ -428,7 +441,7 @@ impl DatabaseDriver for SqliteDriver {
     ) -> AppResult<QueryResult> {
         let conn = sqlite_conn(handle)?;
         let sql = format!("SELECT * FROM {}", quote_ident(&table.table));
-        query_rows(conn, &sql).await
+        query_rows(conn, &sql, None).await
     }
 
     async fn load_tables_summary(
@@ -534,35 +547,64 @@ fn query_table_sizes(c: &Connection) -> rusqlite::Result<BTreeMap<String, (i64, 
     Ok(map)
 }
 
-async fn query_rows(conn: SharedConn, sql: &str) -> AppResult<QueryResult> {
+async fn query_rows(
+    conn: SharedConn,
+    sql: &str,
+    max_rows: Option<usize>,
+) -> AppResult<QueryResult> {
     let start = Instant::now();
     let sql = sql.to_string();
     run_blocking(conn, move |c| {
         let mut stmt = c.prepare(&sql)?;
-        let columns: Vec<String> = stmt
-            .column_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let rows = stmt.query_map([], |row| {
-            let mut m = BTreeMap::new();
-            for (i, col) in columns.iter().enumerate() {
-                m.insert(col.clone(), sqlite_cell(row.get_ref(i)?));
-            }
-            Ok(m)
-        })?;
-        let rows = rows.collect::<rusqlite::Result<Vec<BTreeMap<String, QueryCellValue>>>>()?;
-        Ok((columns, rows))
+        read_statement_rows(&mut stmt, max_rows)
     })
     .await
-    .map(|(columns, rows)| QueryResult {
-        columns,
-        rows,
-        affected_rows: None,
-        elapsed_ms: start.elapsed().as_millis(),
-        message: None,
-        mongo_types: HashMap::new(),
+    .map(|(columns, rows, truncated)| {
+        let message = truncated.then(|| tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS));
+        QueryResult {
+            columns,
+            rows,
+            affected_rows: None,
+            elapsed_ms: start.elapsed().as_millis(),
+            message,
+            mongo_types: HashMap::new(),
+            switched_database: None,
+        }
     })
+}
+
+/// 在已 prepared 的查询语句上逐行读取，沿用列去重、sqlite_cell 映射与 max_rows 截断逻辑。
+/// 返回 (columns, rows, truncated)。
+fn read_statement_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    max_rows: Option<usize>,
+) -> rusqlite::Result<(Vec<String>, Vec<BTreeMap<String, QueryCellValue>>, bool)> {
+    let raw_columns: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let columns = core_domain::unique_column_names(&raw_columns);
+    let mut mapped = stmt.query_map([], |row| {
+        let mut m = BTreeMap::new();
+        for (i, col) in columns.iter().enumerate() {
+            m.insert(col.clone(), sqlite_cell(row.get_ref(i)?));
+        }
+        Ok(m)
+    })?;
+    let mut rows: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
+    let mut truncated = false;
+    while let Some(row) = mapped.next() {
+        if let Some(max) = max_rows
+            && rows.len() >= max
+        {
+            truncated = true;
+            break;
+        }
+        rows.push(row?);
+    }
+    drop(mapped);
+    Ok((columns, rows, truncated))
 }
 
 /// 从唯一索引的 CREATE 声明中解析涉及的列名
@@ -591,6 +633,9 @@ fn column_decl_contains(create_sql: &str, column: &str, keyword: &str) -> bool {
     let keyword = keyword.to_ascii_uppercase();
     let lower_sql = create_sql.to_ascii_lowercase();
     let lower_col = column.to_ascii_lowercase();
+    if lower_col.is_empty() {
+        return false;
+    }
     // 扫描列名出现的每个位置，要求左右是标识符边界，再检查该列声明片段
     let mut from = 0;
     while let Some(rel) = lower_sql[from..].find(&lower_col) {
@@ -615,7 +660,9 @@ fn column_decl_contains(create_sql: &str, column: &str, keyword: &str) -> bool {
                 return true;
             }
         }
-        from = pos + 1;
+        // 必须跳过整个匹配（而不是 +1）：列名以多字节字符开头时，
+        // pos + 1 落在字符中间，下一次切片会直接 panic。
+        from = pos + lower_col.len();
     }
     false
 }
@@ -626,7 +673,7 @@ fn sqlite_cell(value: rusqlite::types::ValueRef<'_>) -> QueryCellValue {
         rusqlite::types::ValueRef::Integer(i) => i.to_string().into(),
         rusqlite::types::ValueRef::Real(f) => f.to_string().into(),
         rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).to_string().into(),
-        rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).to_string().into(),
+        rusqlite::types::ValueRef::Blob(b) => QueryCellValue::Bytes(b.to_vec()),
     }
 }
 
@@ -888,5 +935,166 @@ mod tests {
         assert_eq!(result.rows[0]["s"].as_text(), Some("hi"));
         assert!(result.rows[1]["v"].is_null());
         assert!(result.rows[1]["s"].is_null());
+    }
+
+    #[tokio::test]
+    async fn execute_insert_returning_returns_rows() {
+        let driver = SqliteDriver;
+        let profile = memory_profile();
+        let mut handle = driver.connect(&profile, "", None).await.unwrap();
+        driver
+            .execute_sql(
+                &mut handle,
+                QueryExecution {
+                    connection_id: "c1".into(),
+                    database: None,
+                    sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)".into(),
+                },
+            )
+            .await
+            .unwrap();
+        // INSERT ... RETURNING 必须按结果集处理，而不是报 ExecuteReturnedResults
+        let result = driver
+            .execute_sql(
+                &mut handle,
+                QueryExecution {
+                    connection_id: "c1".into(),
+                    database: None,
+                    sql: "INSERT INTO t (name) VALUES ('a') RETURNING id".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.columns, vec!["id"]);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0]["id"].as_text(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn execute_select_with_leading_comment_succeeds() {
+        let driver = SqliteDriver;
+        let profile = memory_profile();
+        let mut handle = driver.connect(&profile, "", None).await.unwrap();
+        // 以注释开头的合法 SELECT 不能按 SQL 前缀误判
+        let result = driver
+            .execute_sql(
+                &mut handle,
+                QueryExecution {
+                    connection_id: "c1".into(),
+                    database: None,
+                    sql: "-- 注释\nSELECT 1 AS x".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.columns, vec!["x"]);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0]["x"].as_text(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn execute_plain_insert_reports_affected_rows() {
+        let driver = SqliteDriver;
+        let profile = memory_profile();
+        let mut handle = driver.connect(&profile, "", None).await.unwrap();
+        driver
+            .execute_sql(
+                &mut handle,
+                QueryExecution {
+                    connection_id: "c1".into(),
+                    database: None,
+                    sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let result = driver
+            .execute_sql(
+                &mut handle,
+                QueryExecution {
+                    connection_id: "c1".into(),
+                    database: None,
+                    sql: "INSERT INTO t (name) VALUES ('a')".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+        assert_eq!(result.affected_rows, Some(1));
+        assert_eq!(result.message.as_deref(), Some(tr!("语句执行成功")));
+    }
+
+    #[tokio::test]
+    async fn execute_pragma_dispatches_by_column_metadata() {
+        let driver = SqliteDriver;
+        let profile = memory_profile();
+        let mut handle = driver.connect(&profile, "", None).await.unwrap();
+        // PRAGMA journal_mode 有列，应走查询分支
+        let result = driver
+            .execute_sql(
+                &mut handle,
+                QueryExecution {
+                    connection_id: "c1".into(),
+                    database: None,
+                    sql: "PRAGMA journal_mode".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.columns, vec!["journal_mode"]);
+        assert_eq!(result.rows.len(), 1);
+        // PRAGMA foreign_keys=ON 无列，应走 execute 分支并能正常执行
+        let result = driver
+            .execute_sql(
+                &mut handle,
+                QueryExecution {
+                    connection_id: "c1".into(),
+                    database: None,
+                    sql: "PRAGMA foreign_keys = ON".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+        assert_eq!(result.message.as_deref(), Some(tr!("语句执行成功")));
+    }
+
+    /// 中断必须真的让正在执行的语句失败返回，否则 UI 显示"已取消"、
+    /// 实际 UPDATE/DELETE 仍会提交。
+    #[test]
+    fn interrupt_aborts_running_statement() {
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        let conn = Connection::open_in_memory().unwrap();
+        let interrupt = conn.get_interrupt_handle();
+        let shared = Arc::new(StdMutex::new(conn));
+        let worker = shared.clone();
+        let task = std::thread::spawn(move || {
+            let guard = worker.lock().unwrap();
+            guard.query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) \
+                 SELECT count(*) FROM cnt",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        interrupt.interrupt();
+        let result = task.join().expect("查询线程不应 panic");
+        assert!(result.is_err(), "中断后语句必须返回错误，实际: {result:?}");
+    }
+
+    /// 列名以多字节字符开头时，旧实现用 pos+1 前进会切进字符中间直接 panic。
+    #[test]
+    fn column_decl_contains_handles_multibyte_column_names() {
+        let sql = "CREATE TABLE t (\n  \"名称\" TEXT AUTOINCREMENT,\n  \"备注\" TEXT\n)";
+        assert!(column_decl_contains(sql, "名称", "AUTOINCREMENT"));
+        assert!(!column_decl_contains(sql, "名称", "PRIMARY KEY"));
+        // 同一列名多次出现，必须能继续向后扫描而不是 panic
+        let repeated = "CREATE TABLE t (\"名称\" TEXT, \"名称\" TEXT)";
+        assert!(!column_decl_contains(repeated, "名称", "AUTOINCREMENT"));
     }
 }

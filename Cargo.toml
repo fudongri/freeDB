@@ -29,6 +29,7 @@ license = "MIT"
 
 [workspace.dependencies]
 aes = "0.8"
+aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
 anyhow = "1.0"
 async-trait = "0.1"
@@ -59,6 +60,7 @@ rust_xlsxwriter = "0.84"
 rusqlite = { version = "0.37", features = ["bundled", "chrono", "trace"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 core-domain = { path = "../core-domain" }
 driver-api = { path = "../driver-api" }
+i18n = { path = "../i18n" }
 driver-mongodb = { path = "../driver-mongodb" }
 driver-mysql = { path = "../driver-mysql" }
 driver-postgres = { path = "../driver-postgres" }

@@ -16,10 +16,17 @@ use quick_xml::Writer;
 use secure_store::SecureStore;
 use serde::Deserialize;
 use session_manager::{SessionManager, SessionStatus};
-use std::io::Cursor;
-use std::path::Path;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::io::{BufWriter, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
+
+/// 连接 URI 的密文前缀。带此前缀说明是 SecureStore 加密后的值；
+/// 没有前缀的是旧版本明文（读取时自动迁移为密文）。
+const URI_CIPHER_PREFIX: &str = "freedb-enc:v1:";
 
 #[derive(Clone)]
 pub struct AppServices {
@@ -29,6 +36,8 @@ pub struct AppServices {
     metadata_cache: MetadataCache,
     export_service: ExportService,
     session_manager: SessionManager,
+    /// 「不保存密码」的连接：口令只留在内存，进程退出即失效。
+    session_passwords: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl AppServices {
@@ -42,18 +51,74 @@ impl AppServices {
             secure_store: SecureStore::new()?,
             export_service: ExportService,
             session_manager: SessionManager::default(),
+            session_passwords: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
     pub fn list_connections(&self) -> Result<Vec<ConnectionProfile>> {
         let mut profiles = self.connection_store.list_connections()?;
         for profile in &mut profiles {
+            let legacy_plaintext = self.open_connection_uri(profile);
             profile.password_saved = self
                 .secure_store
                 .load_password(&profile.id)?
                 .is_some();
+            if legacy_plaintext {
+                // 旧库里的 URI 是明文（可能内嵌口令），首次读取时顺手迁移成密文。
+                let mut sealed = profile.clone();
+                match self.seal_connection_uri(&mut sealed) {
+                    Ok(()) => {
+                        if let Err(error) = self.connection_store.update_connection(&sealed) {
+                            warn!(connection_id = %profile.id, error = %error, "连接 URI 迁移失败");
+                        }
+                    }
+                    Err(error) => {
+                        warn!(connection_id = %profile.id, error = %error, "连接 URI 加密失败，保持明文");
+                    }
+                }
+            }
         }
         Ok(profiles)
+    }
+
+    /// 把连接 URI 加密后落库；无 URI 或已是密文时原样返回。
+    fn seal_connection_uri(&self, profile: &mut ConnectionProfile) -> Result<()> {
+        let Some(uri) = profile.connection_uri.clone().filter(|uri| !uri.is_empty()) else {
+            return Ok(());
+        };
+        if uri.starts_with(URI_CIPHER_PREFIX) {
+            return Ok(());
+        }
+        profile.connection_uri = Some(format!(
+            "{URI_CIPHER_PREFIX}{}",
+            self.secure_store.encrypt_text(&uri)?
+        ));
+        Ok(())
+    }
+
+    /// 就地解密连接 URI。返回 true 表示读到的是旧版明文，调用方应回写加密。
+    fn open_connection_uri(&self, profile: &mut ConnectionProfile) -> bool {
+        let Some(uri) = profile.connection_uri.clone() else {
+            return false;
+        };
+        if uri.is_empty() {
+            return false;
+        }
+        let Some(encoded) = uri.strip_prefix(URI_CIPHER_PREFIX) else {
+            return true;
+        };
+        match self.secure_store.decrypt_text(encoded) {
+            Ok(plaintext) => {
+                profile.connection_uri = Some(plaintext);
+                false
+            }
+            Err(error) => {
+                // 主密钥丢失/密文损坏：按"未配置 URI"处理，避免把密文当连接串使用。
+                warn!(connection_id = %profile.id, error = %error, "连接 URI 解密失败，按未配置处理");
+                profile.connection_uri = None;
+                false
+            }
+        }
     }
 
     pub fn save_connection(&self, input: ConnectionProfileInput) -> Result<ConnectionProfile> {
@@ -65,10 +130,19 @@ impl AppServices {
             if let Some(password) = password {
                 self.secure_store.save_password(&profile.id, &password)?;
             }
+            self.session_passwords.lock().remove(&profile.id);
         } else {
             self.secure_store.delete_password(&profile.id)?;
+            // 「不保存密码」时仍允许本次运行内使用：口令只放内存，不落盘。
+            if let Some(password) = password {
+                self.session_passwords
+                    .lock()
+                    .insert(profile.id.clone(), password);
+            }
         }
-        self.connection_store.save_connection(&profile)?;
+        let mut stored = profile.clone();
+        self.seal_connection_uri(&mut stored)?;
+        self.connection_store.save_connection(&stored)?;
         Ok(profile)
     }
 
@@ -102,16 +176,25 @@ impl AppServices {
             if let Some(password) = input.password {
                 self.secure_store.save_password(&connection_id, &password)?;
             }
+            self.session_passwords.lock().remove(connection_id);
         } else {
-            self.secure_store.delete_password(&connection_id)?;
+            self.secure_store.delete_password(connection_id)?;
+            if let Some(password) = input.password {
+                self.session_passwords
+                    .lock()
+                    .insert(connection_id.to_string(), password);
+            }
         }
-        self.connection_store.update_connection(&profile)?;
+        let mut stored = profile.clone();
+        self.seal_connection_uri(&mut stored)?;
+        self.connection_store.update_connection(&stored)?;
         Ok(profile)
     }
 
     pub fn delete_connection(&self, connection_id: &str) -> Result<()> {
         self.connection_store.delete_connection(connection_id)?;
         self.secure_store.delete_password(connection_id)?;
+        self.session_passwords.lock().remove(connection_id);
         self.session_manager.disconnect_connection(connection_id);
         Ok(())
     }
@@ -255,6 +338,13 @@ impl AppServices {
         }
     }
 
+    /// DDL 之后清空某连接的持久化元数据缓存（表列表/列定义）。
+    pub fn clear_metadata_cache(&self, connection_id: &str) {
+        if let Err(error) = self.metadata_cache.clear_connection(connection_id) {
+            warn!(connection_id, error = %error, "清空元数据缓存失败");
+        }
+    }
+
     pub fn merge_metadata_cache(&self, connection_id: &str, entries: &[CachedEntry]) {
         if let Err(error) = self.metadata_cache.merge_for_connection(connection_id, entries) {
             warn!(error = %error, "failed to merge metadata cache");
@@ -364,20 +454,34 @@ impl AppServices {
     }
 
     pub async fn execute_sql(&self, execution: QueryExecution) -> Result<QueryResult> {
-        self.execute_sql_inner(execution, true).await
+        self.execute_sql_inner(execution, true, None).await
+    }
+
+    /// 在指定标签页会话中执行 SQL：事务、`SET` 变量、临时表只影响该标签页。
+    pub async fn execute_sql_in_session(
+        &self,
+        execution: QueryExecution,
+        session: &str,
+    ) -> Result<QueryResult> {
+        self.execute_sql_inner(execution, true, Some(session)).await
     }
 
     /// 执行 SQL 但不记录查询历史（表数据预览/编辑、DDL、生成数据等非查询编辑器场景）
     pub async fn execute_sql_no_history(&self, execution: QueryExecution) -> Result<QueryResult> {
-        self.execute_sql_inner(execution, false).await
+        self.execute_sql_inner(execution, false, None).await
     }
 
-    async fn execute_sql_inner(&self, execution: QueryExecution, record_history: bool) -> Result<QueryResult> {
+    async fn execute_sql_inner(
+        &self,
+        execution: QueryExecution,
+        record_history: bool,
+        session: Option<&str>,
+    ) -> Result<QueryResult> {
         let profile = self.require_connection(&execution.connection_id)?;
         let password = self.require_saved_password(&profile)?;
         let result = self
             .session_manager
-            .execute_sql(&profile, &password, execution.clone())
+            .execute_sql(&profile, &password, execution.clone(), session)
             .await;
         if record_history {
             let (elapsed_ms, success) = match &result {
@@ -432,7 +536,7 @@ impl AppServices {
         };
         let results = self
             .session_manager
-            .execute_sql_batch(&profile, &password, connection_id, database, statements.clone())
+            .execute_sql_batch(&profile, &password, connection_id, database, statements.clone(), None)
             .await;
         // 记录历史
         if record_history {
@@ -460,6 +564,7 @@ impl AppServices {
         connection_id: &str,
         database: Option<&str>,
         statements: Vec<String>,
+        session: Option<&str>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         mut on_result: impl FnMut(String, Result<QueryResult>) -> bool,
     ) -> bool {
@@ -482,7 +587,7 @@ impl AppServices {
         let history_store = self.history_store.clone();
         let conn_id = connection_id.to_string();
         self.session_manager
-            .execute_sql_batch_streaming(&profile, &password, connection_id, database, statements, cancel, move |stmt, result| {
+            .execute_sql_batch_streaming(&profile, &password, connection_id, database, statements, session, cancel, move |stmt, result| {
                 let (elapsed_ms, success) = match &result {
                     Ok(r) => (r.elapsed_ms, true),
                     Err(_) => (0, false),
@@ -529,12 +634,10 @@ impl AppServices {
         sql_text: &str,
     ) -> Result<SavedQueryEntry> {
         let title = title.trim();
-        let sql_text = sql_text.trim();
-        if sql_text.is_empty() {
-            return Err(anyhow!("{}", tr!("没有可保存的语句")));
-        }
+        // 只把 trim 结果用于校验和生成标题：编辑器里的空行属于用户内容，原样落库。
+        let sql_text = saved_query_text(sql_text)?;
         let title = if title.is_empty() {
-            build_saved_query_title(sql_text)
+            build_saved_query_title(sql_text.trim())
         } else {
             title.to_string()
         };
@@ -602,8 +705,8 @@ impl AppServices {
     }
 
     pub fn update_saved_query(&self, id: &str, sql_text: &str, connection_id: &str, database: Option<&str>) -> Result<()> {
-        let sql_text = sql_text.trim();
-        if sql_text.is_empty() {
+        // 与保存一致：仅用 trim 判空，落库保留原文（含首尾空行）。
+        if sql_text.trim().is_empty() {
             return Err(anyhow!("{}", tr!("语句内容不能为空")));
         }
         let connection_name = self
@@ -649,9 +752,11 @@ impl AppServices {
         &self,
         result: &QueryResult,
         table_name: &str,
+        db_kind: DatabaseKind,
         path: impl AsRef<Path>,
     ) -> Result<()> {
-        self.export_service.export_query_result_sql(result, table_name, path)
+        self.export_service
+            .export_query_result_sql(result, table_name, db_kind, path)
     }
 
     pub fn export_query_result_mongo(
@@ -663,50 +768,81 @@ impl AppServices {
         self.export_service.export_query_result_mongo(result, collection, path)
     }
 
-    /// Dump a single table's structure (and optionally data) as SQL.
-    pub async fn dump_table_sql(
+    /// 单表转储：边格式化边写文件，先写临时文件再原子替换目标。
+    ///
+    /// `cancel` 置位后会在安全检查点尽快返回 `转储已取消`；临时文件由 `AtomicFile`
+    /// 的 Drop 清理，不会留下半截文件。
+    pub async fn dump_table_sql_to_file(
         &self,
         table: &TableRef,
         include_data: bool,
         db_kind: DatabaseKind,
-    ) -> Result<String> {
+        path: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut (dyn FnMut(DumpProgress) + Send),
+    ) -> Result<()> {
+        ensure_dump_not_cancelled(cancel)?;
         let profile = self.require_connection(&table.connection_id)?;
         let password = self.require_saved_password(&profile)?;
+        on_progress(DumpProgress {
+            table_index: 1,
+            table_total: 1,
+            table_name: table.table.clone(),
+            bytes_written: 0,
+            table_done: false,
+        });
 
-        let table_def = self.session_manager.load_table_definition(&profile, &password, table).await.map_err(into_anyhow)?;
+        let table_def = self
+            .session_manager
+            .load_table_definition(&profile, &password, table)
+            .await
+            .map_err(into_anyhow)?;
 
         let data = if include_data {
-            Some(self.session_manager.dump_table_all_data(&profile, &password, table).await.map_err(into_anyhow)?)
+            Some(
+                self.session_manager
+                    .dump_table_all_data(&profile, &password, table)
+                    .await
+                    .map_err(into_anyhow)?,
+            )
         } else {
             None
         };
 
-        let qualified_name = match db_kind {
-            DatabaseKind::Postgres => {
-                let schema = table.schema.as_deref().unwrap_or("public");
-                format!("{schema}.{}", table.table)
-            }
-            _ => table.table.clone(),
-        };
-
-        Ok(export_service::sql_dump::dump_table_sql(
-            &qualified_name,
+        ensure_dump_not_cancelled(cancel)?;
+        let sql = export_service::sql_dump::dump_table_sql(
+            &table.table,
+            table.schema.as_deref(),
             &table_def,
             data.as_ref(),
             db_kind,
             include_data,
-        ))
+        );
+        write_file_atomically(path, &sql)?;
+        on_progress(DumpProgress {
+            table_index: 1,
+            table_total: 1,
+            table_name: table.table.clone(),
+            bytes_written: sql.len() as u64,
+            table_done: true,
+        });
+        Ok(())
     }
 
-    /// Dump all tables in a database as SQL.
-    pub async fn dump_database_sql(
+    /// 整库转储：逐表格式化并写入文件，写完一张表就释放它的数据，
+    /// 峰值内存从"所有表之和"降到"最大的那张表"。
+    pub async fn dump_database_sql_to_file(
         &self,
         connection_id: &str,
         database: &str,
         schema: Option<&str>,
         include_data: bool,
         db_kind: DatabaseKind,
-    ) -> Result<String> {
+        path: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut (dyn FnMut(DumpProgress) + Send),
+    ) -> Result<()> {
+        ensure_dump_not_cancelled(cancel)?;
         let profile = self.require_connection(connection_id)?;
         let password = self.require_saved_password(&profile)?;
 
@@ -723,40 +859,111 @@ impl AppServices {
             loaded: false,
         };
 
-        let children = self.session_manager.load_node_children(&profile, &password, &parent).await.map_err(into_anyhow)?;
+        let children = self
+            .session_manager
+            .load_node_children(&profile, &password, &parent)
+            .await
+            .map_err(into_anyhow)?;
 
-        let mut tables = Vec::new();
-        for child in &children {
-            if !matches!(child.node_type, ExplorerNodeType::Table) {
-                continue; // skip views for now
+        // MySQL/MongoDB 的数据库子节点就是表；PostgreSQL 多一层 Schema，
+        // 需要展开后再导出，否则整库导出会得到 0 张表且不报错。
+        let mut table_nodes = Vec::new();
+        for child in children {
+            match child.node_type {
+                ExplorerNodeType::Table => table_nodes.push(child),
+                ExplorerNodeType::Schema => {
+                    let schema_children = self
+                        .session_manager
+                        .load_node_children(&profile, &password, &child)
+                        .await
+                        .map_err(into_anyhow)?;
+                    table_nodes.extend(
+                        schema_children
+                            .into_iter()
+                            .filter(|node| matches!(node.node_type, ExplorerNodeType::Table)),
+                    );
+                }
+                _ => {}
             }
+        }
+
+        let mut out = AtomicFile::create(path)?;
+        out.write(&export_service::sql_dump::dump_database_header(
+            table_nodes.len(),
+            db_kind,
+        ))?;
+        let total = table_nodes.len();
+        on_progress(DumpProgress {
+            table_index: 0,
+            table_total: total,
+            table_name: String::new(),
+            bytes_written: out.written(),
+            table_done: false,
+        });
+
+        for (index, child) in table_nodes.iter().enumerate() {
+            ensure_dump_not_cancelled(cancel)?;
             let table_ref = TableRef {
                 connection_id: connection_id.to_string(),
                 database: Some(database.to_string()),
-                schema: child.schema.clone().or_else(|| schema.map(|s| s.to_string())),
+                schema: child
+                    .schema
+                    .clone()
+                    .or_else(|| schema.map(|s| s.to_string())),
                 table: child.name.clone(),
                 is_view: false,
             };
-            let table_def = self.session_manager.load_table_definition(&profile, &password, &table_ref).await.map_err(into_anyhow)?;
+            on_progress(DumpProgress {
+                table_index: index + 1,
+                table_total: total,
+                table_name: child.name.clone(),
+                bytes_written: out.written(),
+                table_done: false,
+            });
+            let table_def = self
+                .session_manager
+                .load_table_definition(&profile, &password, &table_ref)
+                .await
+                .map_err(into_anyhow)?;
 
+            // 数据只在这一张表的生命周期内存活，写完即释放。
             let data = if include_data {
-                Some(self.session_manager.dump_table_all_data(&profile, &password, &table_ref).await.map_err(into_anyhow)?)
+                Some(
+                    self.session_manager
+                        .dump_table_all_data(&profile, &password, &table_ref)
+                        .await
+                        .map_err(into_anyhow)?,
+                )
             } else {
                 None
             };
 
-            let qualified_name = match db_kind {
-                DatabaseKind::Postgres => {
-                    let s = table_ref.schema.as_deref().unwrap_or("public");
-                    format!("{s}.{}", table_ref.table)
-                }
-                _ => table_ref.table.clone(),
-            };
-
-            tables.push((qualified_name, table_def, data));
+            ensure_dump_not_cancelled(cancel)?;
+            out.write(&export_service::sql_dump::dump_table_sql(
+                &table_ref.table,
+                table_ref.schema.as_deref(),
+                &table_def,
+                data.as_ref(),
+                db_kind,
+                include_data,
+            ))?;
+            out.write("\n")?;
+            on_progress(DumpProgress {
+                table_index: index + 1,
+                table_total: total,
+                table_name: child.name.clone(),
+                bytes_written: out.written(),
+                table_done: false,
+            });
         }
 
-        Ok(export_service::sql_dump::dump_database_sql(tables, db_kind, include_data))
+        out.write(&export_service::sql_dump::dump_database_footer(db_kind))?;
+        out.finish()
+    }
+
+    /// 释放标签页会话（关闭标签页 / 切换连接时调用）。
+    pub fn evict_session(&self, session: &str) {
+        self.session_manager.evict_session(session);
     }
 
     pub fn disconnect_connection(&self, connection_id: &str) {
@@ -892,10 +1099,18 @@ impl AppServices {
         Ok(())
     }
 
+    pub fn delete_password(&self, id: &str) -> Result<()> {
+        self.secure_store.delete_password(id)?;
+        Ok(())
+    }
+
     fn require_connection(&self, connection_id: &str) -> Result<ConnectionProfile> {
-        self.connection_store
+        let mut profile = self
+            .connection_store
             .get_connection(connection_id)?
-            .ok_or_else(|| anyhow!("connection not found"))
+            .ok_or_else(|| anyhow!("connection not found"))?;
+        self.open_connection_uri(&mut profile);
+        Ok(profile)
     }
 
     fn require_saved_password(&self, profile: &ConnectionProfile) -> Result<String> {
@@ -903,13 +1118,20 @@ impl AppServices {
         if profile.kind == DatabaseKind::Sqlite {
             return Ok(String::new());
         }
-        self.secure_store
-            .load_password(&profile.id)?
-            .ok_or_else(|| anyhow!("{}", tr!("该连接未保存密码，请重新编辑连接后保存密码")))
+        if let Some(password) = self.secure_store.load_password(&profile.id)? {
+            return Ok(password);
+        }
+        if let Some(password) = self.session_passwords.lock().get(&profile.id) {
+            return Ok(password.clone());
+        }
+        Err(anyhow!(
+            "{}",
+            tr!("该连接没有可用的密码：请在连接设置中保存密码，或重新输入密码")
+        ))
     }
 
     pub fn export_config(&self, path: &Path) -> Result<()> {
-        let connections = self.connection_store.list_connections()?;
+        let connections = self.list_connections()?;
         let all_queries = self.history_store.list_all_saved_queries(10_000)?;
 
         let mut w = Writer::new(Cursor::new(Vec::new()));
@@ -929,10 +1151,7 @@ impl AppServices {
             write_elem(&mut w, "host", &conn.host)?;
             write_elem(&mut w, "port", &conn.port.to_string())?;
             write_elem(&mut w, "username", &conn.username)?;
-            if let Ok(Some(encrypted)) = self.secure_store.load_encrypted_password(&conn.id) {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&encrypted);
-                write_elem(&mut w, "password", &encoded)?;
-            }
+            // 不导出密码：导出文件常被共享/上传网盘，而本地密文与本机主密钥同属一份凭据。
             if let Some(ref db) = conn.default_database {
                 write_elem(&mut w, "defaultDatabase", db)?;
             }
@@ -942,7 +1161,8 @@ impl AppServices {
                 write_elem(&mut w, "replicaSet", rs)?;
             }
             if let Some(ref uri) = conn.connection_uri {
-                write_elem(&mut w, "connectionUri", uri)?;
+                // URI 里常内嵌口令（mongodb://user:pass@host），导出前打码。
+                write_elem(&mut w, "connectionUri", &redact_connection_uri(uri))?;
             }
             if let Some(ref fp) = conn.file_path {
                 write_elem(&mut w, "filePath", fp)?;
@@ -966,8 +1186,7 @@ impl AppServices {
 
         let xml = String::from_utf8(w.into_inner().into_inner())
             .map_err(|e| anyhow!("xml encoding error: {e}"))?;
-        std::fs::write(path, xml)?;
-        Ok(())
+        write_file_atomically(path, &xml)
     }
 
     pub fn import_config(&self, path: &Path) -> Result<ImportResult> {
@@ -982,20 +1201,39 @@ impl AppServices {
         // 原始连接 ID → 连接名（供导入时补全 connection_name 快照）
         let mut name_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
+        let mut skipped_queries = 0usize;
         for conn in &bundle.connections {
             let new_id = Uuid::new_v4().to_string();
-            let kind = match conn.kind.as_deref() {
-                Some("mysql") => DatabaseKind::MySql,
-                Some("postgres") => DatabaseKind::Postgres,
-                Some("mongodb") => DatabaseKind::MongoDb,
-                _ => DatabaseKind::MySql,
+            let kind_value = conn.kind.as_deref().unwrap_or("mysql");
+            let kind = DatabaseKind::from_db_value(kind_value).map_err(|_| {
+                anyhow!(
+                    "{}",
+                    tr!("配置文件中存在不支持的数据库类型: {}", kind_value)
+                )
+            })?;
+            let ssl_mode = conn
+                .ssl_mode
+                .as_deref()
+                .and_then(|value| SslMode::from_db_value(value).ok())
+                .unwrap_or(SslMode::Prefer);
+            let port: u16 = match conn.port.as_deref() {
+                Some(value) if !value.trim().is_empty() => value.trim().parse().map_err(|_| {
+                    anyhow!("{}", tr!("配置文件中的端口不是合法数字: {}", value))
+                })?,
+                _ => default_port(kind),
             };
-            let ssl_mode = match conn.ssl_mode.as_deref() {
-                Some("disable") => SslMode::Disable,
-                Some("require") => SslMode::Require,
-                _ => SslMode::Prefer,
-            };
-            let port: u16 = conn.port.as_deref().unwrap_or("3306").parse().unwrap_or(3306);
+            // 旧版导出的 password 是 base64 密文：能解开的才导入，解不开则丢弃，
+            // 绝不把"看起来像 base64"的字符串当密文或明文猜测。
+            let imported_password = conn
+                .password
+                .as_deref()
+                .and_then(|encoded| {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+                    self.secure_store
+                        .import_encrypted_password(&new_id, &bytes)
+                        .then_some(())
+                })
+                .is_some();
             let profile = ConnectionProfile {
                 id: new_id.clone(),
                 name: conn.name.clone().unwrap_or_default(),
@@ -1005,7 +1243,7 @@ impl AppServices {
                 port,
                 username: conn.username.clone().unwrap_or_default(),
                 default_database: conn.default_database.clone(),
-                password_saved: conn.password.is_some(),
+                password_saved: imported_password,
                 ssl_mode,
                 sort_order: 0,
                 last_used_at: None,
@@ -1017,21 +1255,15 @@ impl AppServices {
                     .map(|s| s == "true")
                     .unwrap_or(false),
                 replica_set: conn.replica_set.clone(),
-                connection_uri: conn.connection_uri.clone(),
+                connection_uri: conn
+                    .connection_uri
+                    .as_deref()
+                    .map(strip_masked_uri_password),
                 file_path: conn.file_path.clone(),
             };
-            if let Some(ref pw) = conn.password {
-                match base64::engine::general_purpose::STANDARD.decode(pw) {
-                    Ok(encrypted) => {
-                        self.secure_store.save_encrypted_password(&new_id, &encrypted)?;
-                    }
-                    Err(_) => {
-                        // 兼容旧格式（明文密码）
-                        self.secure_store.save_password(&new_id, pw)?;
-                    }
-                }
-            }
-            self.connection_store.save_connection(&profile)?;
+            let mut stored = profile;
+            self.seal_connection_uri(&mut stored)?;
+            self.connection_store.save_connection(&stored)?;
             // 记录旧 ID → 新 ID 映射（savedQueries 引用旧 connectionId）
             // 由于导出时 connectionId 是原始 ID，需要通过匹配来映射
             // 这里用顺序索引：第 i 个连接对应原始 ID
@@ -1045,24 +1277,24 @@ impl AppServices {
         // 为保存的查询重新映射 connection_id
         for q in &bundle.saved_queries {
             let original_id = q.connection_id.as_deref().unwrap_or("");
-            let new_conn_id = id_map
-                .get(original_id)
-                .cloned()
-                .or_else(|| id_map.values().next().cloned());
-            if let Some(conn_id) = new_conn_id {
-                self.history_store.save_query(
-                    &conn_id,
-                    q.database.as_deref(),
-                    q.title.as_deref().unwrap_or(""),
-                    q.sql_text.as_deref().unwrap_or(""),
-                    name_map.get(original_id).map(String::as_str),
-                )?;
-            }
+            let Some(conn_id) = id_map.get(original_id).cloned() else {
+                // 找不到归属连接的查询不再"随便挂到第一个连接"上，跳过并计数。
+                skipped_queries += 1;
+                continue;
+            };
+            self.history_store.save_query(
+                &conn_id,
+                q.database.as_deref(),
+                q.title.as_deref().unwrap_or(""),
+                q.sql_text.as_deref().unwrap_or(""),
+                name_map.get(original_id).map(String::as_str),
+            )?;
         }
 
         Ok(ImportResult {
             connections_added: bundle.connections.len(),
-            queries_added: bundle.saved_queries.len(),
+            queries_added: bundle.saved_queries.len().saturating_sub(skipped_queries),
+            skipped_queries,
         })
     }
 }
@@ -1087,6 +1319,146 @@ fn validate_connection_input(input: &ConnectionProfileInput) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 原子写文本文件：先写 `<path>.tmp` 并落盘，再 rename 覆盖目标。
+/// 磁盘写满/进程中断时不会破坏已有文件。
+fn write_file_atomically(path: &Path, text: &str) -> Result<()> {
+    let mut file = AtomicFile::create(path)?;
+    file.write(text)?;
+    file.finish()
+}
+
+/// 带临时文件与自动清理的写入器。
+/// 转储进度：`table_index` 从 1 开始；`table_total` 为 0 表示还在收集表清单。
+#[derive(Debug, Clone)]
+pub struct DumpProgress {
+    pub table_index: usize,
+    pub table_total: usize,
+    pub table_name: String,
+    pub bytes_written: u64,
+    /// 当前表是否已写完（用于把进度条从「正在处理第 i 张」推进到「已处理 i 张」）。
+    pub table_done: bool,
+}
+
+/// 转储的取消检查点；放在耗时操作之间，取消后尽快返回。
+fn ensure_dump_not_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(anyhow!(tr!("转储已取消")));
+    }
+    Ok(())
+}
+
+struct AtomicFile {
+    tmp: PathBuf,
+    target: PathBuf,
+    file: Option<BufWriter<std::fs::File>>,
+    finished: bool,
+    written: u64,
+}
+
+impl AtomicFile {
+    fn create(target: &Path) -> Result<Self> {
+        let mut tmp = target.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let file = std::fs::File::create(&tmp)
+            .map_err(|error| anyhow!(tr!("无法创建临时文件 {}: {}", tmp.display(), error)))?;
+        Ok(Self {
+            tmp,
+            target: target.to_path_buf(),
+            file: Some(BufWriter::new(file)),
+            finished: false,
+            written: 0,
+        })
+    }
+
+    fn write(&mut self, text: &str) -> Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| anyhow!("临时文件已关闭"))?;
+        file.write_all(text.as_bytes())?;
+        self.written += text.len() as u64;
+        Ok(())
+    }
+
+    fn written(&self) -> u64 {
+        self.written
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            // 必须先关闭句柄：Windows 上无法重命名仍被打开的文件。
+            drop(file);
+        }
+        if std::fs::rename(&self.tmp, &self.target).is_err() {
+            // Windows 的 rename 不能覆盖已存在的目标文件，先删除再重试。
+            let _ = std::fs::remove_file(&self.target);
+            std::fs::rename(&self.tmp, &self.target)?;
+        }
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// 保存查询的文本校验：只拒绝纯空白，返回原文（保留首尾空行）。
+fn saved_query_text(sql_text: &str) -> Result<&str> {
+    if sql_text.trim().is_empty() {
+        return Err(anyhow!("{}", tr!("没有可保存的语句")));
+    }
+    Ok(sql_text)
+}
+
+/// 导出配置时隐藏 URI 中的口令：`scheme://user:pass@host` → `scheme://user:***@host`。
+/// 导入时把导出打码的 `user:***@host` 还原成 `user@host`（口令留空，需用户重填），
+/// 否则 `***` 会被当成真实口令存进连接配置。
+fn strip_masked_uri_password(uri: &str) -> String {
+    uri.replace(":***@", "@")
+}
+
+fn redact_connection_uri(uri: &str) -> String {
+    let Some(scheme_end) = uri.find("://") else {
+        return uri.to_string();
+    };
+    let rest_start = scheme_end + 3;
+    let rest = &uri[rest_start..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return uri.to_string();
+    };
+    let userinfo = &authority[..at];
+    let Some(colon) = userinfo.find(':') else {
+        return uri.to_string();
+    };
+    format!(
+        "{}{}:***{}",
+        &uri[..rest_start],
+        &userinfo[..colon],
+        &rest[at..]
+    )
+}
+
+/// 未填端口时按数据库类型给默认值。
+fn default_port(kind: DatabaseKind) -> u16 {
+    match kind {
+        DatabaseKind::MySql => 3306,
+        DatabaseKind::Postgres => 5432,
+        DatabaseKind::MongoDb => 27017,
+        DatabaseKind::Sqlite => 0,
+    }
 }
 
 fn into_anyhow(error: AppError) -> anyhow::Error {
@@ -1115,6 +1487,8 @@ fn build_saved_query_title(sql_text: &str) -> String {
 pub struct ImportResult {
     pub connections_added: usize,
     pub queries_added: usize,
+    /// 因缺少归属连接而被跳过的查询数
+    pub skipped_queries: usize,
 }
 
 #[derive(Deserialize)]
@@ -1188,4 +1562,73 @@ fn write_elem(w: &mut Writer<Cursor<Vec<u8>>>, tag: &str, value: &str) -> Result
     w.write_event(Event::Text(BytesText::new(value)))?;
     w.write_event(Event::End(BytesEnd::new(tag)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_password_in_connection_uri() {
+        assert_eq!(
+            redact_connection_uri("mongodb://alice:secret@db.example.com:27017/app?authSource=admin"),
+            "mongodb://alice:***@db.example.com:27017/app?authSource=admin"
+        );
+        // 没有口令时保持原样
+        assert_eq!(
+            redact_connection_uri("mongodb://db.example.com:27017/app"),
+            "mongodb://db.example.com:27017/app"
+        );
+        assert_eq!(redact_connection_uri("not a uri"), "not a uri");
+    }
+
+    #[test]
+    fn masked_uri_password_is_dropped_on_import() {
+        assert_eq!(
+            strip_masked_uri_password("mongodb://alice:***@db.example.com:27017/app"),
+            "mongodb://alice@db.example.com:27017/app"
+        );
+        // 没有打码占位符时保持原样
+        assert_eq!(
+            strip_masked_uri_password("mongodb://alice@db.example.com/app"),
+            "mongodb://alice@db.example.com/app"
+        );
+    }
+
+    #[test]
+    fn saved_query_keeps_surrounding_blank_lines() {
+        let text = "\nSELECT 1;\n\n";
+        assert_eq!(saved_query_text(text).unwrap(), text);
+        assert!(saved_query_text(" \n\t").is_err());
+    }
+
+    #[test]
+    fn dump_cancel_checkpoint_returns_early() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(ensure_dump_not_cancelled(&cancel).is_ok());
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = ensure_dump_not_cancelled(&cancel).unwrap_err();
+        assert!(error.to_string().contains("转储已取消"));
+    }
+
+    #[test]
+    fn atomic_file_tracks_written_bytes() {
+        let dir = std::env::temp_dir().join(format!("freedb-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.sql");
+        let mut file = AtomicFile::create(&path).unwrap();
+        file.write("SELECT 1;").unwrap();
+        assert_eq!(file.written(), 9);
+        file.finish().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 1;");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn default_ports_match_engine_defaults() {
+        assert_eq!(default_port(DatabaseKind::MySql), 3306);
+        assert_eq!(default_port(DatabaseKind::Postgres), 5432);
+        assert_eq!(default_port(DatabaseKind::MongoDb), 27017);
+    }
 }

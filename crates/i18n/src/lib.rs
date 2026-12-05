@@ -109,14 +109,12 @@ fn en(key: &'static str) -> &'static str {
         "查看" => "View",
         "设置" => "Settings",
         "工具" => "Tools",
-        "慢查询分析" => "Slow Query Analysis",
         "MySQL 慢查询分析" => "MySQL Slow Query Analysis",
 
         "快捷键速查表" => "Shortcuts",
         "运行日志" => "Logs",
         "切换语言" => "Language",
         "滚动速度" => "Scroll Speed",
-        "切换主题" => "Toggle Theme",
         "主题" => "Theme",
         "浅色" => "Light",
         "浅色 · 暖调" => "Light · Warm",
@@ -135,18 +133,11 @@ fn en(key: &'static str) -> &'static str {
         // ── app.rs toolbar / menus ──
         "新建连接" => "New Connection",
         "新建查询" => "New Query",
-        "新建查询 ({}+D)" => "New Query ({}+D)",
-        "切换浅色" => "Switch to Light",
-        "切换深色" => "Switch to Dark",
-        "连接列表" => "Connections",
         "仅活跃" => "Active",
         "切换侧边栏" => "Toggle Sidebar",
-        "折叠侧边栏" => "Collapse Sidebar",
-        "展开侧边栏" => "Expand Sidebar",
         "折叠侧边栏 ({}+1)" => "Collapse Sidebar ({}+1)",
         "展开侧边栏 ({}+1)" => "Expand Sidebar ({}+1)",
         "搜索" => "Search",
-        "回车搜索" => "Press Enter to search",
         "新建数据库" => "New Database",
         "数据库名称" => "Database Name",
         "编辑连接" => "Edit Connection",
@@ -172,7 +163,6 @@ fn en(key: &'static str) -> &'static str {
         // ── 文件管理（右键菜单） ──
         "新建文件夹" => "New Folder",
         "新建 SQL 文件" => "New SQL File",
-        "新建查询.sql" => "query.sql",
         "粘贴" => "Paste",
         "已复制 {}" => "Copied {}",
         "已粘贴 {} 项" => "Pasted {} item(s)",
@@ -205,7 +195,6 @@ fn en(key: &'static str) -> &'static str {
         "查看视图定义" => "View View Definition",
         "查看集合定义" => "View Collection Definition",
         "在新标签页中打开" => "Open in New Tab",
-        "仅查看定义，未加载数据。点击刷新可获取数据" => "Definition only, data not loaded. Click refresh to load data",
         "重命名视图" => "Rename View",
         "重命名表" => "Rename Table",
         "重命名集合" => "Rename Collection",
@@ -224,7 +213,6 @@ fn en(key: &'static str) -> &'static str {
         "重命名数据库" => "Rename Database",
         "重命名 Schema" => "Rename Schema",
         "新名称" => "New Name",
-        "转储 SQL ▸" => "Dump \u{25B8}",
         "转储数据 ▸" => "Dump Data \u{25B8}",
         "仅结构" => "Structure Only",
         "结构和数据" => "Structure and Data",
@@ -233,7 +221,6 @@ fn en(key: &'static str) -> &'static str {
         "查看所有模式" => "View All Schemas",
         "搜索模式名..." => "Search schema name...",
         "正在刷新模式列表..." => "Refreshing schema list...",
-        "模式列表" => "Schema List",
         "加载中..." => "Loading...",
         "暂无数据" => "No data",
         "搜索表名..." => "Search table name...",
@@ -274,8 +261,6 @@ fn en(key: &'static str) -> &'static str {
         "从左侧选择一个数据库连接开始，或新建一个连接" => "Select a database connection on the left, or create a new one",
         "执行全部" => "Execute All",
         "执行全部 ({}+R)" => "Execute All ({}+R)",
-        "执行选中SQL" => "Execute Selected",
-        "执行选中SQL ({}+R)" => "Execute Selected ({}+R)",
         "停止" => "Stop",
         "历史" => "History",
         "保存查询" => "Save Query",
@@ -290,7 +275,6 @@ fn en(key: &'static str) -> &'static str {
         "请选择数据库" => "Select a database",
         "已选择数据库: {}" => "Selected database: {}",
         "(无)" => "(none)",
-        "\u{25C0}  展开保存查询面板" => "\u{25C0}  Expand saved queries panel",
         "\u{25BC} 折叠底部面板" => "\u{25BC} Collapse bottom panel",
         "\u{25B2}  展开底部面板" => "\u{25B2}  Expand bottom panel",
         "{} 列 / {} 行 / {} ms" => "{} cols / {} rows / {} ms",
@@ -302,7 +286,6 @@ fn en(key: &'static str) -> &'static str {
         "执行一条查询语句后，结果会显示在这里" => "Run a query to see results here",
         "暂无执行历史" => "No execution history",
         "执行过的语句会显示在这里，方便再次使用" => "Executed statements will appear here for reuse",
-        "{} 条记录" => "{} records",
         "清空历史" => "Clear History",
         "执行时间" => "Time",
         "耗时" => "Duration",
@@ -314,7 +297,6 @@ fn en(key: &'static str) -> &'static str {
         "字段" => "Columns",
         "索引" => "Indexes",
         "语句预览" => "Statement Preview",
-        "脚本预览" => "Statement Preview",
         "表名:" => "Table:",
         "集合名:" => "Collection:",
         "请输入表名" => "Enter table name",
@@ -337,12 +319,10 @@ fn en(key: &'static str) -> &'static str {
         "引擎" => "Engine",
         "创建时间" => "Created At",
         "非空" => "Not Null",
-        "PK" => "PK",
         "自增" => "Auto Inc",
         "默认值" => "Default",
         "注释" => "Comment",
         "索引名" => "Index Name",
-        "唯一" => "Unique",
         "包含列" => "Columns",
         "创建索引" => "Create Index",
         "索引名：" => "Index Name:",
@@ -351,9 +331,6 @@ fn en(key: &'static str) -> &'static str {
         "取消" => "Cancel",
         "筛选" => "Filter",
         "排序" => "Sort",
-        "排序:" => "Sort:",
-        "启用" => "Enabled",
-        "禁用" => "Disabled",
         "已启用" => "Enabled",
         "已禁用" => "Disabled",
         "导出 \u{25BE}" => "Export \u{25BE}",
@@ -376,7 +353,6 @@ fn en(key: &'static str) -> &'static str {
         "表预览已刷新: {} 行, {} ms" => "Table preview refreshed: {} rows, {} ms",
         "表预览刷新失败" => "Table preview refresh failed",
         "加载失败：任务异常终止" => "Load failed: task terminated abnormally",
-        "已复制 {}" => "Copied {}",
         "已清除选择" => "Selection cleared",
         "已复制 {} 列, {} 行" => "Copied {} cols, {} rows",
         "已复制 {} 行, {} 列" => "Copied {} rows, {} cols",
@@ -438,11 +414,8 @@ fn en(key: &'static str) -> &'static str {
         "创建表成功" => "Table created",
         "创建表失败: {}" => "Failed to create table: {}",
         "没有待保存的修改" => "No pending changes to save",
-        "视图暂不支持直接编辑" => "View editing is not yet supported",
-        "无法获取行数据" => "Cannot fetch row data",
         "无法构建 WHERE 条件" => "Cannot build WHERE condition",
         "已保存 {} 处修改" => "Saved {} change(s)",
-        "正在保存..." => "Saving...",
         "正在保存 {} 处修改到数据库，请稍候..." => "Saving {} change(s) to database, please wait...",
         "部分保存：成功 {}，有失败" => "Partial save: {} succeeded, some failed",
         "视图暂不支持新增记录" => "Adding rows to views is not yet supported",
@@ -465,9 +438,7 @@ fn en(key: &'static str) -> &'static str {
         "已复制为 insertOne 命令" => "Copied as insertOne command",
         "已复制 {} 条记录" => "Copied {} record(s)",
         "已复制数据" => "Data copied",
-        "请先选择一个连接后再查看历史查询" => "Select a connection before viewing history",
         "请先选择一个连接后再保存查询" => "Select a connection before saving query",
-        "已格式化" => "Formatted",
         "排序更新失败: {}" => "Sort update failed: {}",
 
         // ── app.rs table context menu ──
@@ -477,13 +448,9 @@ fn en(key: &'static str) -> &'static str {
         // ── app.rs result tabs ──
         "结果" => "Result",
         "消息" => "Messages",
-        "历史" => "History",
         "结果{}" => "Result {}",
 
         // ── app.rs dialog placeholders ──
-        "当前没有查询历史" => "No query history yet",
-        "暂无保存的查询" => "No saved queries",
-        "查询名称" => "Query Name",
         "保存" => "Save",
         "文件路径" => "File Path",
         "浏览..." => "Browse...",
@@ -510,19 +477,9 @@ fn en(key: &'static str) -> &'static str {
 
         // ── app.rs 慢查询分析 ──
         "导入日志文件" => "Import Log File",
-        "日志文件" => "Log Files",
-        "解析失败" => "Parse failed",
         "读取文件失败" => "Failed to read file",
         "聚合统计" => "Aggregated Stats",
-        "进程列表" => "Process List",
         "原始日志条目" => "Raw Log Entries",
-        "次数" => "Count",
-        "总耗时" => "Total Time",
-        "均耗时" => "Avg Time",
-        "最大耗时" => "Max Time",
-        "总耗时(s)" => "Total(s)",
-        "均耗时(s)" => "Avg(s)",
-        "最大耗时(s)" => "Max(s)",
         "sql执行次数" => "Exec Count",
         "平均执行时间(s)" => "Avg Exec Time(s)",
         "平均等待锁的时间(s)" => "Avg Lock Time(s)",
@@ -530,18 +487,12 @@ fn en(key: &'static str) -> &'static str {
         "平均扫描的行数量" => "Avg Rows Examined",
         "#" => "#",
         "示例 SQL:" => "Example SQL:",
-        "点击「SHOW PROCESSLIST」查看当前进程" => "Click SHOW PROCESSLIST to view processes",
         "点击「导入日志文件」加载 MySQL 慢查询日志" => "Click Import Log File to load MySQL slow query log",
         "无日志数据，请先导入文件" => "No log data, import a file first",
         "共" => "Total",
-        "查询耗时(s)" => "Query Time(s)",
-        "发送行" => "Rows Sent",
-        "扫描行" => "Rows Exam",
         "扫描行数" => "Rows Examined",
-        "SQL 指纹" => "SQL Fingerprint",
         "首次出现" => "First Seen",
         "最后出现" => "Last Seen",
-        "未选择连接" => "No connection selected",
         "发送行数" => "Rows Sent",
         "执行语句" => "Statement",
         "语句类型" => "Statement Type",
@@ -569,7 +520,6 @@ fn en(key: &'static str) -> &'static str {
         "dropIndex 需要一个索引名称参数" => "dropIndex requires an index name argument",
         "已删除索引: {}" => "Dropped index: {}",
         "已删除集合 {} 的所有索引" => "Dropped all indexes on collection {}",
-        "createIndexes 每项需要 keys 字段" => "Each createIndexes entry requires a keys field",
         "已创建索引" => "Index created",
         "已创建 {} 个索引" => "Created {} index(es)",
         "replaceOne 需要 filter 参数" => "replaceOne requires a filter argument",
@@ -603,7 +553,6 @@ fn en(key: &'static str) -> &'static str {
 
         // ── app-services.rs ──
         "测试连接需要密码" => "Password is required to test the connection",
-        "该连接未保存密码，请重新编辑连接后保存密码" => "No saved password for this connection. Please edit and save the password.",
         "连接名称不能为空" => "Connection name cannot be empty",
         "连接名称 \"{}\" 已存在" => "Connection name \"{}\" already exists",
         "主机地址不能为空" => "Host address cannot be empty",
@@ -623,12 +572,9 @@ fn en(key: &'static str) -> &'static str {
         "● 有未保存的修改" => "● Unsaved Changes",
         "💾 保存 (Enter)" => "💾 Save (Enter)",
         "✕ 取消 (Esc)" => "✕ Cancel (Esc)",
-        "删除 (Enter)" => "Delete (Enter)",
-        "取消 (Esc)" => "Cancel (Esc)",
         "重置为 1000" => "Reset to 1000",
         "暂无 DDL" => "No DDL",
         "正在加载 DDL..." => "Loading DDL...",
-        "🔍 EXPLAIN 执行计划" => "🔍 Explain Plan",
         "🔍 当前语句执行计划" => "🔍 Explain Current Statement Plan",
         "是 null" => "is null",
         "不是 null" => "is not null",
@@ -677,11 +623,7 @@ fn en(key: &'static str) -> &'static str {
         "XML, XML数据" => "XML",
 
         // ── app.rs 更多缺失翻译 ──
-        "全部" => "All",
-        "按连接" => "By Connection",
-        "按库" => "By Database",
         "没有匹配的保存查询" => "No matching saved queries",
-        "已加载保存查询：{}" => "Loaded saved query: {}",
         "重命名" => "Rename",
         "删除" => "Delete",
         "加载" => "Load",
@@ -694,7 +636,6 @@ fn en(key: &'static str) -> &'static str {
         "保存密码" => "Save Password",
         "保存连接" => "Save Connection",
         "测试连接" => "Test Connection",
-        "配置数据库连接信息" => "Configure database connection",
         "（默认）" => "(default)",
         "默认数据库" => "Default Database",
         "验证数据库" => "Auth Database",
@@ -742,9 +683,6 @@ fn en(key: &'static str) -> &'static str {
         "复制为 INSERT 语句" => "Copy as INSERT",
         "复制为 updateOne 命令" => "Copy as updateOne command",
         "复制为 UPDATE 语句" => "Copy as UPDATE",
-        "复制选中 {} 条为 INSERT" => "Copy {} selected as INSERT",
-        "复制为 insertOne 命令" => "Copy as insertOne command",
-        "复制选中 {} 条为 insertMany" => "Copy {} selected as insertMany",
         "复制选中 {} 条数据" => "Copy {} selected rows",
         "已复制预览语句" => "Preview statement copied",
         "完整复制" => "Full Copy",
@@ -777,7 +715,6 @@ fn en(key: &'static str) -> &'static str {
         "清空" => "Clear",
         "隐藏面板" => "Hide Panel",
         "清除排序" => "Clear Sort",
-        "分组" => "Group By",
         "全选" => "Select All",
         "全不选" => "Deselect All",
         "替换" => "Replace",
@@ -787,8 +724,6 @@ fn en(key: &'static str) -> &'static str {
         "替换为…" => "Replace with...",
         "全部替换" => "Replace All",
         "正则错误: {}" => "Regex error: {}",
-        "是" => "Yes",
-        "否" => "No",
         "无" => "None",
         "到" => "to",
         "起始值" => "Start value",
@@ -818,19 +753,14 @@ fn en(key: &'static str) -> &'static str {
         "大小写敏感" => "Case Sensitive",
         "设置为空白字符串" => "Set to Empty String",
         "设置为空白字符串 ({})" => "Set to Empty String ({})",
-        "已应用" => "Applied",
         "未应用" => "Not Applied",
-        "已保存" => "Saved",
         "删除确认" => "Delete Confirmation",
-        "确认要删除吗？" => "Confirm delete?",
         "确认要删除 {} 条记录吗？" => "Confirm delete {} record(s)?",
         "确认要删除「{}」吗？" => "Confirm delete \"{}\"?",
         "确认要删除「{}」吗？此操作不可撤销。" => "Confirm delete \"{}\"? This cannot be undone.",
         "确认要清空「{}」吗？此操作不可撤销。" => "Confirm clear \"{}\"? This cannot be undone.",
         "确认要清空 {} 个表吗？此操作不可撤销。" => "Confirm clear {} tables? This cannot be undone.",
         "确认要删除 {} 个表吗？此操作不可撤销。" => "Confirm delete {} tables? This cannot be undone.",
-        "确认 (Enter)" => "Confirm (Enter)",
-        "执行 (Enter)" => "Execute (Enter)",
         "确认保存" => "Confirm Save",
         "即将执行 {} 条 SQL，修改 {} 个单元格：" => "About to execute {} SQL statement(s), modifying {} cell(s):",
         "已有" => "Existing",
@@ -846,12 +776,10 @@ fn en(key: &'static str) -> &'static str {
         "▼ 降序" => "▼ Descending",
         "▲ 升序" => "▲ Ascending",
         "◉ 语句预览" => "◉ Statement Preview",
-        "预览语句" => "Preview Statement",
         "▶ 执行选中语句" => "▶ Execute Selected",
         "执行选中语句" => "Execute Selected",
         "执行选中语句 ({}+R)" => "Execute Selected ({}+R)",
         "▶ 执行当前语句" => "▶ Execute Current Statement",
-        "执行当前语句" => "Execute Current Statement",
         "✕ 取消编辑" => "✕ Cancel Edit",
         "● {} 处未保存的修改" => "● {} unsaved change(s)",
         "{} 条日志" => "{} log entries",
@@ -910,14 +838,16 @@ fn en(key: &'static str) -> &'static str {
         "查看 DDL" => "View DDL",
         "在编辑器中打开" => "Open in Editor",
         "单元格值" => "Cell Value",
-        "正在加载表..." => "Loading tables...",
-        "未加载到表，请在侧边栏刷新连接" => "No tables loaded, refresh the connection in the sidebar",
         "第 {} 行" => "Row {}",
         "显示全部" => "Show All",
         "表名：查看 DDL" => "Table name: view DDL",
         "SQL 表名：打开表" => "SQL table name: open table",
         "解除默认 1000 行限制，按上次执行方式重跑" => "Remove the default 1000-row limit and rerun the last execution",
         "对没有 LIMIT 的 SELECT 自动追加 LIMIT 1000；取消勾选可查询全部" => "Append LIMIT 1000 to SELECTs without LIMIT; untick to run the full query",
+        "仅查询" => "Query Only",
+        "勾选后只允许执行查询语句（SELECT/SHOW/EXPLAIN 等），写操作会被拦截" => "When ticked, only query statements (SELECT/SHOW/EXPLAIN, etc.) can run; write operations are blocked",
+        "「仅查询」模式下只能执行查询语句" => "Only query statements can run in \"Query Only\" mode",
+        "未执行：`{}` 不是查询语句；需执行写操作请先取消工具栏「仅查询」" => "Not executed: `{}` is not a query statement; untick \"Query Only\" in the toolbar to run write operations",
         "已默认限制前 1000 行；可在工具栏取消「限制 1000 行」以查询全部" => "Limited to the first 1000 rows by default; untick \"Limit 1000 rows\" in the toolbar to run the full query",
         "输入以搜索…" => "Type to search…",
         "没有匹配项" => "No matches",
@@ -925,7 +855,6 @@ fn en(key: &'static str) -> &'static str {
         "切换行注释" => "Toggle Line Comment",
         "切换注释" => "Toggle Comment",
         "自动补全" => "Autocomplete",
-        "常用快捷键" => "Common Shortcuts",
         "查找（编辑器/结果）" => "Find (Editor/Results)",
         "放大" => "Zoom In",
         "缩小" => "Zoom Out",
@@ -943,8 +872,6 @@ fn en(key: &'static str) -> &'static str {
         "生成数量" => "Count",
         "开始生成" => "Start",
         "行" => "rows",
-        "跳过: {} (自增)" => "Skipped: {} (auto-increment)",
-        "允许 NULL" => "Allow NULL",
         "再次生成" => "Generate Again",
         "表定义未加载" => "Table definition not loaded",
         "列约束" => "Column Constraints",
@@ -966,10 +893,7 @@ fn en(key: &'static str) -> &'static str {
         "允许NULL值" => "Allow NULL",
         "使用默认值" => "Use Default",
 
-        "正在下载更新..." => "Downloading update...",
-        "更新已下载完成" => "Update downloaded",
         "重启完成更新" => "Restart to update",
-        "更新失败: {}" => "Update failed: {}",
         "重试" => "Retry",
         "下载任务异常终止" => "Download task terminated unexpectedly",
         "网络错误: {}" => "Network error: {}",
@@ -981,7 +905,6 @@ fn en(key: &'static str) -> &'static str {
         "无法备份旧版本: {}" => "Cannot backup old version: {}",
         "复制应用失败: {}" => "Failed to copy application: {}",
         "复制应用失败" => "Failed to copy application",
-        "启动安装程序失败: {}" => "Failed to launch installer: {}",
         "自动更新暂不支持此平台" => "Auto-update is not supported on this platform",
 
         "详细" => "Detail",
@@ -999,15 +922,11 @@ fn en(key: &'static str) -> &'static str {
         "选择文本" => "Select Text",
         "返回渲染视图" => "Back to Rendered View",
         "拖选或 ⌘A 全选后复制" => "Drag to select or ⌘A to select all, then copy",
+        "插入编辑器" => "Insert into Editor",
         "数据质量检查" => "Data Quality Check",
         "数据分析" => "Data Analysis",
         "提供商" => "Provider",
-        "API Key" => "API Key",
-        "Base URL" => "Base URL",
         "模型" => "Model",
-        "发送" => "Send",
-        "OpenAI 兼容" => "OpenAI Compatible",
-        "Claude" => "Claude",
         "AI 设置..." => "AI Settings...",
         "AI 助手面板" => "AI Assistant Panel",
         "停止生成" => "Stop",
@@ -1016,9 +935,7 @@ fn en(key: &'static str) -> &'static str {
         "连接失败: {}" => "Connection failed: {}",
         "AI 配置已保存" => "AI settings saved",
         "已激活" => "Active",
-        "请先配置 AI 设置" => "Please configure AI settings first",
         "继续提问… (/clear 清空)" => "Ask a follow-up... (/clear to reset)",
-        "AI 错误: {}" => "AI Error: {}",
         "AI 正在回复..." => "AI is responding...",
         "{} 条对话" => "{} messages",
         "输入问题开始对话..." => "Type a question to start chatting...",
@@ -1027,18 +944,13 @@ fn en(key: &'static str) -> &'static str {
         "模型列表" => "Model List",
         "已切换模型" => "Model switched",
         "默认模型" => "Default Model",
-        "配置 AI 模型与密钥" => "Configure AI models and API keys",
-        "自定义 URL" => "Custom URL",
         "在侧边栏定位" => "Locate in sidebar",
-        "查看 DDL 面板" => "View DDL Panel",
         "查看 DDL 面板 ({}+2)" => "View DDL Panel ({}+2)",
         "整数, 有符号 64 位" => "INTEGER, signed 64-bit",
         "文本, 字符串" => "TEXT, string",
         "浮点数, 8 字节 IEEE" => "REAL, 8-byte IEEE float",
         "二进制, 原样存储" => "BLOB, stored as-is",
         "数值, 亲和性类型" => "NUMERIC, affinity type",
-        "变长字符串, TEXT 亲和性" => "VARCHAR, TEXT affinity",
-        "定长字符串, TEXT 亲和性" => "CHAR, TEXT affinity",
 
         // ── MongoDB 类型建议 ──
         "字符串, 文本数据" => "String, text data",
@@ -1064,10 +976,6 @@ fn en(key: &'static str) -> &'static str {
         "更新时刷新" => "Refresh on update",
 
         // ── 结果表头 / 进程列表 ──
-        "时间" => "Time",
-        "用户" => "User",
-        "命令" => "Command",
-        "时间(s)" => "Time(s)",
         "SQL" => "SQL",
 
         // ── 新增记录 ──
@@ -1110,7 +1018,6 @@ fn en(key: &'static str) -> &'static str {
         // ── ai-service / slowlog-parser ──
         "工具调用超过最大轮次" => "Maximum tool call rounds exceeded",
         "解析错误: {}" => "Parse error: {}",
-        "BSON 转换错误: {}" => "BSON conversion error: {}",
         "启动安装程序失败（UAC 提权被拒绝或取消）" => "Failed to launch installer (UAC elevation denied or cancelled)",
         "保存排序失败: {}" => "Failed to save sort: {}",
         "展开全部" => "Expand All",
@@ -1120,6 +1027,207 @@ fn en(key: &'static str) -> &'static str {
         "已移动保存查询" => "Saved query moved",
         "移动查询失败: {}" => "Failed to move query: {}",
 
+        // ── 审查修复补充 ──
+        "AI 服务错误: {}" => "AI service error: {}",
+        "API Key 无效或权限不足" => "Invalid API key or insufficient permissions",
+        "请求频率超限，请稍后重试" => "Rate limit exceeded, please retry later",
+        "响应解析失败: {}" => "Failed to parse response: {}",
+        "切换 DDL 面板" => "Toggle DDL panel",
+        "保存失败: {}" => "Save failed: {}",
+        "正在保存修改..." => "Saving changes...",
+        "加载中" => "Loading",
+        "片段" => "Snippet",
+        "缺少文档参数" => "Missing document argument",
+        "参数解析失败: {}" => "Failed to parse argument: {}",
+        " - 副本" => " - copy",
+        " - 副本 ({})" => " - copy ({})",
+        "结果超过 {} 行，已截断" => "Result truncated: more than {} rows",
+        "慢日志文件超过 {} MB，请先切分后再分析" => "Slow log is larger than {} MB; split it before analyzing",
+
+        // ── P0/P1 修复新增 ──
+        "SSE 数据流缓冲区超过 8 MiB 上限，连接可能异常" => "SSE buffer exceeded the 8 MiB limit; the connection may be abnormal",
+        "{} 需要过滤条件参数；如需匹配全部记录请显式传入 {}" => "{} requires a filter argument; pass {} explicitly to match all records",
+        "一次执行产生多个结果集，仅显示最后一个" => "Multiple result sets were produced; only the last one is shown",
+        "主密钥文件损坏（应为 32 字节）：{}。删除该文件后需重新输入所有已保存的密码" => "Master key file is corrupted (expected 32 bytes): {}. Delete it and re-enter all saved passwords",
+        "前一条语句失败，本条未执行" => "Previous statement failed; this one was not executed",
+        "加密失败" => "Encryption failed",
+        "密文校验失败（可能被篡改，或主密钥不匹配）" => "Ciphertext verification failed (tampered or wrong master key)",
+        "导入成功：新增 {} 个连接，{} 条查询，{} 条查询因缺少归属连接被跳过" => "Imported {} connections and {} queries; {} queries skipped because their connection was missing",
+        "无法创建临时文件 {}: {}" => "Failed to create temporary file {}: {}",
+        "有未保存的修改，请先保存后再刷新、排序或翻页" => "There are unsaved changes; save them before refreshing, sorting, or paging",
+        "当前连接绑定数据库 {}，不能操作数据库 {}" => "This connection is bound to database {} and cannot operate on database {}",
+        "有未保存的修改，请先保存或取消后再排序" => "There are unsaved changes; save or cancel them before sorting",
+        "有未保存的修改，请先保存或取消后再切换结果" => "There are unsaved changes; save or cancel them before switching results",
+        "有未保存的修改，请先保存或取消后再关闭结果" => "There are unsaved changes; save or cancel them before closing the result",
+        "有未保存的修改，请先保存或取消后再执行" => "There are unsaved changes; save or cancel them before running",
+        "该表没有主键，无法安全定位行，已禁止编辑" => "This table has no primary key; row-targeted editing is disabled",
+        "该表没有主键，无法安全定位行，已禁止保存" => "This table has no primary key; saving row changes is disabled",
+        "语句未影响任何行，记录可能已被修改或删除" => "The statement affected 0 rows; the record may have been changed or deleted",
+        "SQLite 不支持修改主键或自增属性，请重建表" => "SQLite cannot alter primary keys or auto-increment; rebuild the table instead",
+        "createIndex 需要索引键参数" => "createIndex requires an index key argument",
+        "文件尚未成功保存，已取消关闭" => "The file was not saved successfully; closing has been cancelled",
+        "等待空闲连接超时（30 秒），请检查是否有长时间未完成的查询" => "Timed out waiting for an idle connection (30s); check for long-running queries",
+        "网络流意外中断，回答可能不完整" => "Network stream ended unexpectedly; the answer may be incomplete",
+        "该标签页已有语句正在执行" => "A statement is already running in this tab",
+        "该连接没有可用的密码：请在连接设置中保存密码，或重新输入密码" => "No password available for this connection: save or re-enter it in connection settings",
+        "配置文件中存在不支持的数据库类型: {}" => "Unsupported database type in config file: {}",
+        "配置文件中的端口不是合法数字: {}" => "Invalid port in config file: {}",
+
+        "未加载到表，请在侧边栏刷新连接" => "No table loaded; refresh the connection in the sidebar",
+        "正在加载表..." => "Loading table...",
+
+        "获取校验和失败: {}" => "Failed to fetch checksum: {}",
+        "读取校验和失败: {}" => "Failed to read checksum: {}",
+        "校验和格式非法，已放弃安装" => "Invalid checksum format; installation aborted",
+        "读取更新包失败: {}" => "Failed to read update package: {}",
+        "校验任务失败: {}" => "Checksum verification failed: {}",
+        "更新包校验失败：文件可能被篡改，已删除下载内容" => "Update package checksum mismatch: the file may have been tampered with; download deleted",
+
+        "刷新元数据缓存" => "Refresh Metadata Cache",
+        "已清空元数据缓存，正在重新加载..." => "Metadata cache cleared; reloading...",
+
+        "正在转储" => "Dumping",
+        "正在收集表清单…" => "Collecting table list…",
+        "正在转储第 {} / {} 张表" => "Dumping table {} of {}",
+        "共 {} 张表" => "{} tables in total",
+        "已写入 {}" => "Written {}",
+        "已用时 {} 秒" => "{} s elapsed",
+        "取消会在当前表处理完后生效" => "Cancellation takes effect after the current table finishes",
+        "取消转储" => "Cancel dump",
+        "正在取消转储…" => "Cancelling dump…",
+        "已取消转储" => "Dump cancelled",
+        "已有转储任务正在进行" => "A dump is already in progress",
+        "转储已取消" => "Dump cancelled",
+
         _ => key,
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use regex::Regex;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    fn unescape(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let chars: Vec<char> = raw.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                match chars[i + 1] {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '0' => out.push('\0'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'u' if chars.get(i + 2) == Some(&'{') => {
+                        if let Some(end) = chars[i + 3..].iter().position(|c| *c == '}') {
+                            let hex: String = chars[i + 3..i + 3 + end].iter().collect();
+                            if let Ok(code) = u32::from_str_radix(&hex, 16)
+                                && let Some(ch) = char::from_u32(code)
+                            {
+                                out.push(ch);
+                            }
+                            i = i + 3 + end + 1;
+                            continue;
+                        }
+                        out.push(chars[i + 1]);
+                    }
+                    other => out.push(other),
+                }
+                i += 2;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if matches!(name, "target" | "third_party" | ".git") {
+                    continue;
+                }
+                collect_rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// 翻译表与源码必须严格一一对应：
+    /// - 代码里出现的每个 `tr!` 字面量都要有英文翻译；
+    /// - 翻译表里不允许残留没人使用的 key（防止文案改动后静默腐化）。
+    #[test]
+    fn translation_table_matches_source_usage() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = manifest.parent().and_then(|p| p.parent()).expect("workspace root");
+        let mut files = Vec::new();
+        for sub in ["apps", "crates"] {
+            collect_rust_files(&workspace.join(sub), &mut files);
+        }
+
+        let tr_re = Regex::new(r#"tr!\(\s*"((?:[^"\\]|\\.)*)""#).expect("tr! regex");
+        let arm_re =
+            Regex::new(r#"(?m)^\s*"((?:[^"\\]|\\.)*)"\s*=>"#).expect("en() arm regex");
+
+        let mut used: HashSet<String> = HashSet::new();
+        for path in &files {
+            if path.ends_with("crates/i18n/src/lib.rs") {
+                continue;
+            }
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(_) => continue,
+            };
+            for captures in tr_re.captures_iter(&text) {
+                used.insert(unescape(&captures[1]));
+            }
+        }
+
+        let source = std::fs::read_to_string(manifest.join("src/lib.rs")).expect("read lib.rs");
+        // 只扫描 en() 的函数体：从 `fn en(` 到第一个 4 空格缩进的 `}`。
+        // （翻译文案里含 `{}` 占位符，不能靠数大括号定位。）
+        let mut body = String::new();
+        let mut in_en = false;
+        for line in source.lines() {
+            if line.starts_with("fn en(") {
+                in_en = true;
+                continue;
+            }
+            if in_en && line == "    }" {
+                break;
+            }
+            if in_en {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        assert!(!body.is_empty(), "未能定位 en() 函数体");
+        let defined: HashSet<String> = arm_re
+            .captures_iter(&body)
+            .map(|captures| unescape(&captures[1]))
+            .collect();
+
+        let mut missing: Vec<&String> = used.difference(&defined).collect();
+        missing.sort();
+        assert!(
+            missing.is_empty(),
+            "以下文案缺少英文翻译，请补到 en(): {missing:?}"
+        );
+
+        let mut unused: Vec<&String> = defined.difference(&used).collect();
+        unused.sort();
+        assert!(
+            unused.is_empty(),
+            "以下英文翻译没有任何 tr! 使用，请删除或补上使用点: {unused:?}"
+        );
     }
 }

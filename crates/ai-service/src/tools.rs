@@ -3,6 +3,23 @@ use tokio::sync::mpsc;
 
 const MAX_TOOL_ROUNDS: usize = 20;
 
+/// 单条工具结果上限。工具返回的是交给模型的上下文，过大会让后续每轮请求线性膨胀。
+const MAX_TOOL_RESULT_BYTES: usize = 8 * 1024;
+
+/// 按字符边界截断工具结果，避免切坏 UTF-8。
+fn truncate_tool_result(mut text: String) -> String {
+    if text.len() <= MAX_TOOL_RESULT_BYTES {
+        return text;
+    }
+    let mut end = MAX_TOOL_RESULT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("\n…（工具结果过长，已截断）");
+    text
+}
+
 /// 带工具调用的完整对话循环
 ///
 /// - `tx`: `Some` 时同时流式推送文本；`None` 时静默收集
@@ -56,7 +73,9 @@ pub async fn chat_with_tools(
 
         // 执行每个工具并追加结果
         for call in &result.tool_calls {
-            let exec_result = executor.execute(&call.name, &call.arguments).await;
+            let exec_result = truncate_tool_result(
+                executor.execute(&call.name, &call.arguments).await,
+            );
             messages.push(ChatMessage::tool_result(&call.id, exec_result));
         }
     }
@@ -90,7 +109,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_tables".into(),
-            description: "列出指定数据库/schema 下的所有表和视图".into(),
+            description: "列出指定数据库/schema 下的表和视图，默认最多返回 200 个，可用 offset 翻页".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -101,6 +120,14 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                     "schema": {
                         "type": "string",
                         "description": "schema 名称（可选，MySQL 无需传）"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "跳过前 N 个表（默认 0）"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "最多返回数量（默认 200，最大 1000）"
                     }
                 },
                 "required": []
@@ -108,7 +135,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_table_columns".into(),
-            description: "获取指定表的列定义，包括列名、数据类型、是否主键、注释等".into(),
+            description: "获取指定表的列定义（表名可为短表名或 schema.table），包括列名、数据类型、是否主键、注释等".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -130,7 +157,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_objects".into(),
-            description: "按关键词搜索数据库中的表、视图、存储过程等对象".into(),
+            description: "按关键词搜索表名和列名，最多返回 50 条".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -143,4 +170,23 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_tool_result_keeps_char_boundary() {
+        let text = "中".repeat(MAX_TOOL_RESULT_BYTES); // 远超上限
+        let truncated = truncate_tool_result(text);
+        assert!(truncated.len() <= MAX_TOOL_RESULT_BYTES + 64);
+        assert!(!truncated.contains('\u{fffd}'));
+        assert!(truncated.ends_with("…（工具结果过长，已截断）"));
+    }
+
+    #[test]
+    fn short_tool_result_is_untouched() {
+        assert_eq!(truncate_tool_result("ok".into()), "ok");
+    }
 }

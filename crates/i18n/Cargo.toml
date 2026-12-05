@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 sys-locale = "0.3"
+
+[dev-dependencies]
+regex.workspace = true

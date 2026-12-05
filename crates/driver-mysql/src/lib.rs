@@ -690,40 +690,71 @@ async fn exec_on_conn(conn: &mut Conn, execution: QueryExecution) -> AppResult<Q
                 .map_err(map_mysql_error)?;
         }
     }
-    let lower = sql.to_ascii_lowercase();
-    if lower.starts_with("select")
-        || lower.starts_with("show")
-        || lower.starts_with("desc")
-        || lower.starts_with("describe")
-        || lower.starts_with("explain")
-        || lower.starts_with("execute")
-        || lower.starts_with("call")
-    {
-        query_rows(conn, &sql).await
-    } else {
-        {
-            let mut rs = conn.query_iter(&sql).await.map_err(map_mysql_error)?;
-            while let Some(_) = rs.next().await.map_err(map_mysql_error)? {}
-        }
-        Ok(QueryResult {
+    // 以结果集列元数据判断是否为查询语句，而不是靠 SQL 前缀：
+    // 前缀判断会漏掉 WITH ... SELECT（CTE），把查询结果读完再丢弃。
+    let mut result_set = conn.query_iter(&sql).await.map_err(map_mysql_error)?;
+    let raw_columns: Vec<String> = result_set
+        .columns_ref()
+        .iter()
+        .map(|c| c.name_str().to_string())
+        .collect();
+
+    if raw_columns.is_empty() {
+        // 无结果集：DML / DDL 等，读完残留的 OK 包后取 affected_rows
+        while result_set.next().await.map_err(map_mysql_error)?.is_some() {}
+        drop(result_set);
+        let affected_rows = conn.affected_rows();
+        return Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
-            affected_rows: Some(conn.affected_rows()),
+            affected_rows: Some(affected_rows),
             elapsed_ms: start.elapsed().as_millis(),
             message: Some(tr!("语句执行成功").to_string()),
             mongo_types: HashMap::new(),
-        })
+            switched_database: None,
+        });
     }
+
+    let columns = core_domain::unique_column_names(&raw_columns);
+    let mut mapped: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
+    let mut truncated = false;
+    // 到达上限后继续把剩余行读完（保持连接协议状态干净），但不再保存
+    while let Some(row) = result_set.next().await.map_err(map_mysql_error)? {
+        if mapped.len() >= core_domain::MAX_QUERY_ROWS {
+            truncated = true;
+            continue;
+        }
+        let mut m = BTreeMap::new();
+        for (i, col) in columns.iter().enumerate() {
+            m.insert(
+                col.clone(),
+                row.as_ref(i).map(mysql_cell).unwrap_or(QueryCellValue::Null),
+            );
+        }
+        mapped.push(m);
+    }
+    let message = truncated
+        .then(|| tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS));
+    Ok(QueryResult {
+        columns,
+        rows: mapped,
+        affected_rows: None,
+        elapsed_ms: start.elapsed().as_millis(),
+        message,
+        mongo_types: HashMap::new(),
+        switched_database: None,
+    })
 }
 
 async fn query_rows(conn: &mut Conn, sql: &str) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut result_set = conn.query_iter(sql).await.map_err(map_mysql_error)?;
-    let columns: Vec<String> = result_set
+    let raw_columns: Vec<String> = result_set
         .columns_ref()
         .iter()
         .map(|c| c.name_str().to_string())
         .collect();
+    let columns = core_domain::unique_column_names(&raw_columns);
     let rows: Vec<Row> = result_set.collect().await.map_err(map_mysql_error)?;
     let mapped = rows
         .iter()
@@ -745,13 +776,19 @@ async fn query_rows(conn: &mut Conn, sql: &str) -> AppResult<QueryResult> {
         elapsed_ms: start.elapsed().as_millis(),
         message: None,
         mongo_types: HashMap::new(),
+        switched_database: None,
     })
 }
 
 fn mysql_cell(value: &Value) -> QueryCellValue {
     match value {
         Value::NULL => QueryCellValue::Null,
-        Value::Bytes(b) => String::from_utf8_lossy(b).to_string().into(),
+        Value::Bytes(b) => match String::from_utf8(b.clone()) {
+            Ok(text) => QueryCellValue::Text(text),
+            // 非 UTF-8 内容（BLOB/GEOMETRY/BINARY 主键等）保留原始字节，
+            // 不能用 lossy 转换，否则导出/复制会得到损坏数据。
+            Err(_) => QueryCellValue::Bytes(b.clone()),
+        },
         Value::Int(v) => v.to_string().into(),
         Value::UInt(v) => v.to_string().into(),
         Value::Float(v) => v.to_string().into(),

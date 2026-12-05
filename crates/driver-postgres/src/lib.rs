@@ -4,6 +4,7 @@ use core_domain::{
     QueryCellValue, QueryExecution, QueryResult, SslMode, TableChangeSet, TableDefinition, TableRef,
 };
 use driver_api::{ConnectionHandle, ConnectionProvider, DatabaseDriver, SchemaSummary};
+use futures_util::TryStreamExt;
 use i18n::tr;
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
@@ -15,6 +16,17 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+fn pg_config(profile: &ConnectionProfile, password: &str, database: &str) -> tokio_postgres::Config {
+    let mut config = tokio_postgres::Config::new();
+    config.host(&profile.host);
+    config.port(profile.port);
+    config.user(&profile.username);
+    config.password(password);
+    config.dbname(database);
+    config.application_name("freedb");
+    config
+}
+
 #[derive(Clone, Default)]
 pub struct PostgresDriver;
 
@@ -24,16 +36,15 @@ impl ConnectionProvider for PostgresDriver {
         &self,
         profile: &ConnectionProfile,
         password: &str,
-        database: Option<&str>,
+        _database: Option<&str>,
     ) -> AppResult<ConnectionHandle> {
         let db = profile.default_database.as_deref().unwrap_or("postgres");
-        let conn_str = format!(
-            "host={} port={} user={} password={} dbname={}",
-            profile.host, profile.port, profile.username, password, db
-        );
+        // 逐字段构造连接配置：密码/用户名里出现空格、单引号或 `=` 时，
+        // 手工拼接的连接串会连错主机甚至被注入额外参数。
+        let config = pg_config(profile, password, db);
         let (client, connection) = match profile.ssl_mode {
             SslMode::Disable => {
-                let (c, conn) = tokio_postgres::connect(&conn_str, NoTls)
+                let (c, conn) = config.connect(NoTls)
                     .await
                     .map_err(map_pg_error)?;
                 let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
@@ -44,7 +55,7 @@ impl ConnectionProvider for PostgresDriver {
                     .danger_accept_invalid_certs(true)
                     .build()
                     .map_err(|e| AppError::connection(format!("TLS init failed: {e}")))?;
-                match tokio_postgres::connect(&conn_str, MakeTlsConnector::new(tls)).await {
+                match config.connect(MakeTlsConnector::new(tls)).await {
                     Ok((c, conn)) => {
                         let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
                         (c, tokio::spawn(h))
@@ -52,7 +63,7 @@ impl ConnectionProvider for PostgresDriver {
                     Err(e) => {
                         let msg = e.to_string().to_ascii_lowercase();
                         if msg.contains("tls") || msg.contains("ssl") {
-                            let (c, conn) = tokio_postgres::connect(&conn_str, NoTls)
+                            let (c, conn) = config.connect(NoTls)
                                 .await
                                 .map_err(map_pg_error)?;
                             let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
@@ -66,14 +77,18 @@ impl ConnectionProvider for PostgresDriver {
             SslMode::Require => {
                 let tls = TlsConnector::new()
                     .map_err(|e| AppError::connection(format!("TLS init failed: {e}")))?;
-                let (c, conn) = tokio_postgres::connect(&conn_str, MakeTlsConnector::new(tls))
+                let (c, conn) = config.connect(MakeTlsConnector::new(tls))
                     .await
                     .map_err(map_pg_error)?;
                 let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
                 (c, tokio::spawn(h))
             }
         };
-        Ok(ConnectionHandle::Postgres { client, connection })
+        Ok(ConnectionHandle::Postgres {
+            client,
+            connection,
+            database: db.to_string(),
+        })
     }
 
     async fn ping(&self, handle: &mut ConnectionHandle) -> AppResult<()> {
@@ -148,6 +163,7 @@ impl DatabaseDriver for PostgresDriver {
                     .database
                     .clone()
                     .ok_or_else(|| AppError::Validation("missing database".into()))?;
+                ensure_database(handle, Some(&db))?;
                 let client = pg_client(handle)?;
                 let rows = client
                     .query(
@@ -253,6 +269,7 @@ impl DatabaseDriver for PostgresDriver {
         handle: &mut ConnectionHandle,
         table: &TableRef,
     ) -> AppResult<TableDefinition> {
+        ensure_database(handle, table.database.as_deref())?;
         let schema = table.schema.clone().unwrap_or_else(|| "public".into());
         let client = pg_client(handle)?;
         // 加载表注释
@@ -383,6 +400,7 @@ impl DatabaseDriver for PostgresDriver {
         handle: &mut ConnectionHandle,
         routine: &core_domain::RoutineRef,
     ) -> AppResult<core_domain::RoutineDefinition> {
+        ensure_database(handle, routine.database.as_deref())?;
         let schema = routine.schema.clone().unwrap_or_else(|| "public".into());
         let client = pg_client(handle)?;
         let create_sql = client
@@ -402,6 +420,7 @@ impl DatabaseDriver for PostgresDriver {
         table: &TableRef,
         limit: u32,
     ) -> AppResult<QueryResult> {
+        ensure_database(handle, table.database.as_deref())?;
         let schema = table.schema.clone().unwrap_or_else(|| "public".into());
         let sql = format!(
             "SELECT * FROM {}.{} LIMIT {}",
@@ -410,7 +429,7 @@ impl DatabaseDriver for PostgresDriver {
             limit
         );
         let client = pg_client(handle)?;
-        simple_query(client, &sql).await
+        simple_query(client, &sql, None).await
     }
 
     async fn execute_sql(
@@ -418,9 +437,11 @@ impl DatabaseDriver for PostgresDriver {
         handle: &mut ConnectionHandle,
         execution: QueryExecution,
     ) -> AppResult<QueryResult> {
+        ensure_database(handle, execution.database.as_deref())?;
         match handle {
             ConnectionHandle::Postgres { client, .. } => {
-                simple_query(client, execution.sql.trim()).await
+                simple_query(client, execution.sql.trim(), Some(core_domain::MAX_QUERY_ROWS))
+                    .await
             }
             _ => Err(AppError::Validation("expected postgres handle".into())),
         }
@@ -503,6 +524,7 @@ impl DatabaseDriver for PostgresDriver {
         database: &str,
         name: &str,
     ) -> AppResult<()> {
+        ensure_database(handle, Some(database))?;
         let client = pg_client(handle)?;
         client
             .simple_query(&format!(
@@ -511,7 +533,6 @@ impl DatabaseDriver for PostgresDriver {
             ))
             .await
             .map_err(map_pg_error)?;
-        let _ = database;
         Ok(())
     }
 
@@ -522,6 +543,7 @@ impl DatabaseDriver for PostgresDriver {
         old_name: &str,
         new_name: &str,
     ) -> AppResult<()> {
+        ensure_database(handle, Some(database))?;
         let client = pg_client(handle)?;
         client
             .simple_query(&format!(
@@ -531,7 +553,6 @@ impl DatabaseDriver for PostgresDriver {
             ))
             .await
             .map_err(map_pg_error)?;
-        let _ = database;
         Ok(())
     }
 
@@ -541,6 +562,7 @@ impl DatabaseDriver for PostgresDriver {
         database: &str,
         name: &str,
     ) -> AppResult<()> {
+        ensure_database(handle, Some(database))?;
         let client = pg_client(handle)?;
         client
             .simple_query(&format!(
@@ -549,7 +571,6 @@ impl DatabaseDriver for PostgresDriver {
             ))
             .await
             .map_err(map_pg_error)?;
-        let _ = database;
         Ok(())
     }
 
@@ -561,6 +582,7 @@ impl DatabaseDriver for PostgresDriver {
         old_name: &str,
         new_name: &str,
     ) -> AppResult<()> {
+        ensure_database(handle, Some(database))?;
         let client = pg_client(handle)?;
         let qualified = match schema {
             Some(s) => format!(
@@ -575,7 +597,6 @@ impl DatabaseDriver for PostgresDriver {
                 quote_pg(new_name)
             ),
         };
-        let _ = database;
         client.simple_query(&qualified).await.map_err(map_pg_error)?;
         Ok(())
     }
@@ -585,6 +606,7 @@ impl DatabaseDriver for PostgresDriver {
         handle: &mut ConnectionHandle,
         table: &core_domain::TableRef,
     ) -> AppResult<QueryResult> {
+        ensure_database(handle, table.database.as_deref())?;
         let schema = table.schema.clone().unwrap_or_else(|| "public".into());
         let sql = format!(
             "SELECT * FROM {}.{}",
@@ -592,15 +614,16 @@ impl DatabaseDriver for PostgresDriver {
             quote_pg(&table.table)
         );
         let client = pg_client(handle)?;
-        simple_query(client, &sql).await
+        simple_query(client, &sql, None).await
     }
 
     async fn load_tables_summary(
         &self,
         handle: &mut ConnectionHandle,
-        _database: &str,
+        database: &str,
         schema: Option<&str>,
     ) -> AppResult<Vec<driver_api::TableSummary>> {
+        ensure_database(handle, Some(database))?;
         let client = pg_client(handle)?;
         let schema_name = schema.unwrap_or("public");
 
@@ -679,9 +702,10 @@ impl DatabaseDriver for PostgresDriver {
     async fn load_routines_summary(
         &self,
         handle: &mut ConnectionHandle,
-        _database: &str,
+        database: &str,
         schema: Option<&str>,
     ) -> AppResult<Vec<driver_api::TableSummary>> {
+        ensure_database(handle, Some(database))?;
         let client = pg_client(handle)?;
         let schema_name = schema.unwrap_or("public");
 
@@ -722,8 +746,9 @@ impl DatabaseDriver for PostgresDriver {
     async fn load_schemas_summary(
         &self,
         handle: &mut ConnectionHandle,
-        _database: &str,
+        database: &str,
     ) -> AppResult<Vec<SchemaSummary>> {
+        ensure_database(handle, Some(database))?;
         let client = pg_client(handle)?;
         let rows = client
             .query(
@@ -755,6 +780,26 @@ impl DatabaseDriver for PostgresDriver {
 
 // ── helpers ──
 
+/// PostgreSQL 连接绑定到固定数据库；调用方请求其他库时必须显式报错，
+/// 否则语句会静默落到默认库的同名对象上（用户以为在操作另一个库）。
+fn ensure_database(handle: &ConnectionHandle, requested: Option<&str>) -> AppResult<()> {
+    // 空字符串与未指定等价，避免把空库名当成跨库请求。
+    let Some(requested) = requested.filter(|database| !database.is_empty()) else {
+        return Ok(());
+    };
+    let ConnectionHandle::Postgres { database, .. } = handle else {
+        return Ok(());
+    };
+    if database_allows(database, Some(requested)) {
+        return Ok(());
+    }
+    Err(AppError::Validation(tr!(
+        "当前连接绑定数据库 {}，不能操作数据库 {}",
+        database,
+        requested
+    )))
+}
+
 fn pg_client(handle: &ConnectionHandle) -> AppResult<&Client> {
     match handle {
         ConnectionHandle::Postgres { client, .. } => Ok(client),
@@ -762,18 +807,39 @@ fn pg_client(handle: &ConnectionHandle) -> AppResult<&Client> {
     }
 }
 
-async fn simple_query(client: &Client, sql: &str) -> AppResult<QueryResult> {
+async fn simple_query(
+    client: &Client,
+    sql: &str,
+    max_rows: Option<usize>,
+) -> AppResult<QueryResult> {
     let start = Instant::now();
-    let messages = client.simple_query(sql).await.map_err(map_pg_error)?;
-    let mut columns = Vec::new();
-    let mut rows = Vec::new();
+    // 流式逐条消费结果：不再先把整个结果集收进 Vec，max_rows 截断才真正省内存。
+    let stream = client.simple_query_raw(sql).await.map_err(map_pg_error)?;
+    // SimpleQueryStream 不是 Unpin，需要在栈上固定后才能调用 try_next。
+    futures_util::pin_mut!(stream);
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
     let mut affected_rows = None;
     let mut message = None;
-    for item in messages {
+    let mut truncated = false;
+    let mut result_set_count = 0usize;
+    while let Some(item) = stream.try_next().await.map_err(map_pg_error)? {
         match item {
+            SimpleQueryMessage::RowDescription(cols) => {
+                // 新结果集开始：换成该结果集的列名并清空行。
+                // 多语句时每个结果集必须按自己的列映射，否则行会错位塞进第一张表。
+                let raw: Vec<String> = cols.iter().map(|c| c.name().to_string()).collect();
+                columns = core_domain::unique_column_names(&raw);
+                rows.clear();
+                result_set_count += 1;
+            }
             SimpleQueryMessage::Row(row) => {
-                if columns.is_empty() {
-                    columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                if let Some(max) = max_rows
+                    && rows.len() >= max
+                {
+                    // 已截断仍继续读流，避免连接停在未读完的协议消息上。
+                    truncated = true;
+                    continue;
                 }
                 let mut mapped = BTreeMap::new();
                 for (i, col) in columns.iter().enumerate() {
@@ -788,10 +854,16 @@ async fn simple_query(client: &Client, sql: &str) -> AppResult<QueryResult> {
             _ => {}
         }
     }
-    if columns.is_empty() && rows.is_empty() {
-        if let Ok(stmt) = client.prepare(sql).await {
-            columns = stmt.columns().iter().map(|c| c.name().to_string()).collect();
-        }
+    if truncated {
+        message = Some(tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS).to_string());
+    }
+    // 多结果集只展示最后一个，追加提示避免用户误以为前几个结果集的数据丢了。
+    if result_set_count > 1 {
+        let hint = tr!("一次执行产生多个结果集，仅显示最后一个").to_string();
+        message = Some(match message {
+            Some(existing) => format!("{existing}\n{hint}"),
+            None => hint,
+        });
     }
     Ok(QueryResult {
         columns,
@@ -800,6 +872,7 @@ async fn simple_query(client: &Client, sql: &str) -> AppResult<QueryResult> {
         elapsed_ms: start.elapsed().as_millis(),
         message,
         mongo_types: HashMap::new(),
+        switched_database: None,
     })
 }
 
@@ -829,5 +902,23 @@ fn map_pg_error(e: tokio_postgres::Error) -> AppError {
         AppError::Query(msg)
     } else {
         AppError::transient_connection(e.to_string())
+    }
+}
+
+/// 连接绑定的数据库是否允许服务请求的数据库。`None` 表示调用方未指定，
+/// 沿用连接自身绑定的库。
+fn database_allows(bound: &str, requested: Option<&str>) -> bool {
+    requested.is_none_or(|requested| requested == bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_binding_allows_only_bound_database() {
+        assert!(database_allows("app", None), "未指定数据库时应沿用绑定库");
+        assert!(database_allows("app", Some("app")));
+        assert!(!database_allows("app", Some("other")), "跨库请求必须被拒绝");
     }
 }

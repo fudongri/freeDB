@@ -252,7 +252,7 @@ mod tests {
         let tree = build_tree(&entries, &live, &order);
         assert_eq!(tree.len(), 2);
         match &tree[0] {
-            QueryTreeNode::Connection { key, children, .. } => {
+            QueryTreeNode::Connection { key, children: _, .. } => {
                 assert_eq!(key, "conn:c2");
             }
             _ => panic!(),

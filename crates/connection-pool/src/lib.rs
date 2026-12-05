@@ -1,4 +1,4 @@
-use core_domain::{AppResult, ConnectionProfile, DatabaseKind};
+use core_domain::{AppError, AppResult, ConnectionProfile, DatabaseKind};
 use driver_api::{ConnectionHandle, ConnectionProvider};
 use driver_mongodb::MongoDbDriver;
 use driver_mysql::MySqlDriver;
@@ -13,6 +13,8 @@ use tokio::time::{sleep, timeout, Duration};
 
 const POOL_MAX_PER_KEY: usize = 5;
 const PING_TIMEOUT_SECS: u64 = 3;
+/// 池满时等待空闲连接的整体截止时间（秒）。超过后直接报错，避免无限等待。
+const ACQUIRE_TIMEOUT_SECS: u64 = 30;
 /// 空闲超过该时长（毫秒）的连接在复用前先验活。
 /// 合盖休眠、切换网络（公司 Wi-Fi ↔ 家庭网络）后，池里的 TCP 连接会变成半开死连接，
 /// 此时写进 socket 不会有任何报错，读则永远等不到回包。复用前 ping 一次即可发现并重建。
@@ -25,9 +27,24 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn pool_key(profile_id: &str, kind: DatabaseKind, database: Option<&str>) -> String {
-    match kind {
-        DatabaseKind::MySql => format!("{profile_id}::mysql"),
+/// 池 key。`session` 非空时追加会话后缀，保证同一标签页始终复用同一条连接，
+/// 从而把事务、`SET` 变量、临时表等会话状态隔离在标签页内部。
+///
+/// MongoDB 的连接没有可泄漏的会话状态（命令本身无状态），不参与会话隔离，
+/// 避免为每个标签页单独创建 Client 及其后台监控任务。
+fn pool_key(
+    profile_id: &str,
+    kind: DatabaseKind,
+    database: Option<&str>,
+    session: Option<&str>,
+) -> String {
+    let base = match kind {
+        // MySQL 驱动会在执行语句前 `USE db`；连接本身会跨语句复用，
+        // 因此 key 必须带上库名，否则 database 为 None 时会读到上一条语句留下的库。
+        DatabaseKind::MySql => match database {
+            Some(db) => format!("{profile_id}::mysql:{db}"),
+            None => format!("{profile_id}::mysql:__no_db__"),
+        },
         DatabaseKind::Postgres | DatabaseKind::MongoDb => match database {
             Some(db) => format!("{profile_id}::{db}"),
             None => format!("{profile_id}::__no_db__"),
@@ -36,6 +53,11 @@ fn pool_key(profile_id: &str, kind: DatabaseKind, database: Option<&str>) -> Str
             Some(db) => format!("{profile_id}::sqlite:{db}"),
             None => format!("{profile_id}::sqlite:__no_db__"),
         },
+    };
+    let session = if kind == DatabaseKind::MongoDb { None } else { session };
+    match session {
+        Some(session) => format!("{base}::session:{session}"),
+        None => base,
     }
 }
 
@@ -117,6 +139,7 @@ impl ConnectionPool {
         profile: &ConnectionProfile,
         password: &str,
         database: Option<&str>,
+        session: Option<&str>,
     ) -> AppResult<Arc<AsyncMutex<ConnectionHandle>>> {
         // PostgreSQL / MongoDB 连接绑定到固定数据库，忽略调用方传入的 database 参数，
         // 始终使用连接配置中的 default_database。Hologres 等代理下 pg_database
@@ -127,10 +150,25 @@ impl ConnectionPool {
         } else {
             database
         };
-        let key = pool_key(&profile.id, profile.kind, effective_db);
+        let key = pool_key(&profile.id, profile.kind, effective_db, session);
+        // 会话连接必须唯一：同一标签页的语句要串行复用同一条连接，
+        // 否则事务/会话变量会被拆到两条连接上。
+        let max_per_key = if session.is_some() && profile.kind != DatabaseKind::MongoDb {
+            1
+        } else {
+            POOL_MAX_PER_KEY
+        };
 
         let mut backoff_ms = 50u64;
+        // 池满等待的整体截止时间：超过后直接报错，而不是无限重试。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(ACQUIRE_TIMEOUT_SECS);
         loop {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(key = %key, "等待空闲连接超时");
+                return Err(AppError::connection(i18n::tr!(
+                    "等待空闲连接超时（30 秒），请检查是否有长时间未完成的查询"
+                )));
+            }
             // 复用空闲连接。频繁使用的连接不做逐次 ping；只有久未确认的连接才先验活，
             // 避免写进休眠/换网后已失效的 socket 导致查询永久挂起。
             let snapshot = self.snapshot(&key);
@@ -156,7 +194,7 @@ impl ConnectionPool {
 
             // 池已满，等待连接释放
             let size = self.len(&key);
-            if size >= POOL_MAX_PER_KEY {
+            if size >= max_per_key {
                 tracing::debug!(key = %key, pool_size = size, "连接池已满，等待空闲连接");
                 sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(5000);
@@ -207,11 +245,55 @@ impl ConnectionPool {
         self.entries.lock().unwrap().remove(key);
     }
 
-    /// 驱逐某 connection 的所有缓存
+    /// 驱逐某一个具体连接（重试/取消时只影响当前会话，不误伤其它标签页）。
+    pub fn evict_handle(&self, handle: &ConnHandle) {
+        let mut map = self.entries.lock().unwrap();
+        let mut removed = 0usize;
+        map.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|entry| !Arc::ptr_eq(&entry.handle, handle));
+            removed += before - entries.len();
+            !entries.is_empty()
+        });
+        if removed > 0 {
+            tracing::info!(removed, "驱逐单条连接");
+        }
+    }
+
+    /// 驱逐某个标签页会话的所有连接（关闭标签页/切换连接时调用）。
+    pub fn evict_session(&self, session: &str) {
+        let suffix = format!("::session:{session}");
+        let mut map = self.entries.lock().unwrap();
+        let count: usize = map.values().map(|entries| entries.len()).sum();
+        map.retain(|key, _| !key.ends_with(&suffix));
+        let remaining: usize = map.values().map(|entries| entries.len()).sum();
+        if count > remaining {
+            tracing::info!(session, removed = count - remaining, "驱逐标签页会话连接");
+        }
+    }
+
+    /// 当前池中仍持有连接的标签页会话 id（用于在连接被驱逐后清理会话状态标记）。
+    pub fn live_sessions(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|key| key.rsplit_once("::session:").map(|(_, session)| session.to_string()))
+            .collect()
+    }
+
+    /// 驱逐某 connection 的所有缓存。
+    ///
+    /// 只匹配该 connection_id 本身或 `connection_id::` 前缀，避免 `conn-1`
+    /// 误删 `conn-10` 的缓存；空 id 直接返回，防止清空整个池。
     pub fn evict(&self, connection_id: &str) {
+        if connection_id.is_empty() {
+            return;
+        }
+        let prefix = format!("{connection_id}::");
         let mut map = self.entries.lock().unwrap();
         let count: usize = map.values().map(|v| v.len()).sum();
-        map.retain(|k, _| !k.starts_with(connection_id));
+        map.retain(|k, _| k != connection_id && !k.starts_with(&prefix));
         let remaining: usize = map.values().map(|v| v.len()).sum();
         let removed = count - remaining;
         if removed > 0 {
@@ -235,7 +317,7 @@ impl ConnectionPool {
         } else {
             database
         };
-        let key = pool_key(&profile.id, profile.kind, effective_db);
+        let key = pool_key(&profile.id, profile.kind, effective_db, None);
         if self.len(&key) >= 2 {
             return Ok(());
         }
@@ -280,5 +362,136 @@ impl ConnectionPool {
                 self.remove(&key, &entry);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_keys_are_isolated_from_shared_connections() {
+        let shared = pool_key("conn-1", DatabaseKind::MySql, Some("db"), None);
+        let tab_a = pool_key("conn-1", DatabaseKind::MySql, Some("db"), Some("query-a"));
+        let tab_b = pool_key("conn-1", DatabaseKind::MySql, Some("db"), Some("query-b"));
+        assert_ne!(shared, tab_a);
+        assert_ne!(tab_a, tab_b);
+        assert!(tab_a.ends_with("::session:query-a"));
+    }
+
+    #[test]
+    fn mongodb_ignores_session_to_reuse_client() {
+        let shared = pool_key("conn-1", DatabaseKind::MongoDb, Some("db"), None);
+        let session = pool_key("conn-1", DatabaseKind::MongoDb, Some("db"), Some("query-a"));
+        assert_eq!(shared, session);
+    }
+
+    /// MySQL 每条语句前会 `USE db`，池 key 必须带库名，否则会复用上一条语句的库。
+    #[test]
+    fn mysql_pool_key_includes_database() {
+        let db1 = pool_key("conn-1", DatabaseKind::MySql, Some("db1"), None);
+        let db2 = pool_key("conn-1", DatabaseKind::MySql, Some("db2"), None);
+        let no_db = pool_key("conn-1", DatabaseKind::MySql, None, None);
+        assert_eq!(db1, "conn-1::mysql:db1");
+        assert_eq!(no_db, "conn-1::mysql:__no_db__");
+        assert_ne!(db1, db2, "不同库必须使用不同的池 key");
+        assert_ne!(db1, no_db, "有库与无库必须隔离");
+
+        // 会话后缀仍追加在库名之后
+        let session = pool_key("conn-1", DatabaseKind::MySql, Some("db1"), Some("tab-a"));
+        assert_eq!(session, "conn-1::mysql:db1::session:tab-a");
+    }
+
+    /// evict 必须按 `connection_id` / `connection_id::` 边界匹配，不能误删前缀相同的连接。
+    #[test]
+    fn evict_matches_exact_connection_prefix_only() {
+        let pool = ConnectionPool::new(60);
+        {
+            let mut map = pool.entries.lock().unwrap();
+            for key in [
+                "conn-1",
+                "conn-1::mysql:db",
+                "conn-1::mysql:db::session:tab-a",
+                "conn-10::mysql:db",
+                "conn-10::mysql:db::session:tab-a",
+            ] {
+                map.insert(key.to_string(), Vec::new());
+            }
+        }
+
+        pool.evict("conn-1");
+
+        let keys: Vec<String> = pool.entries.lock().unwrap().keys().cloned().collect();
+        assert!(!keys.iter().any(|k| k == "conn-1" || k.starts_with("conn-1::")));
+        assert!(
+            keys.iter().filter(|k| k.starts_with("conn-10::")).count() == 2,
+            "前缀相同的其它连接不能被误删: {keys:?}"
+        );
+    }
+
+    /// 空 id 不得清空整个池。
+    #[test]
+    fn evict_empty_id_keeps_all_entries() {
+        let pool = ConnectionPool::new(60);
+        {
+            let mut map = pool.entries.lock().unwrap();
+            map.insert("conn-1::mysql:db".to_string(), Vec::new());
+            map.insert("conn-2::mysql:db".to_string(), Vec::new());
+        }
+
+        pool.evict("");
+
+        assert_eq!(pool.entries.lock().unwrap().len(), 2);
+    }
+
+    fn sqlite_profile(path: &str) -> ConnectionProfile {
+        ConnectionProfile::from_input(
+            "pool-test".into(),
+            core_domain::ConnectionProfileInput {
+                name: "pool-test".into(),
+                kind: DatabaseKind::Sqlite,
+                file_path: Some(path.to_string()),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn sessions_use_distinct_connections_and_reuse_within_session() {
+        let path = std::env::temp_dir().join(format!("freedb-pool-{}.sqlite3", std::process::id()));
+        let profile = sqlite_profile(path.to_str().unwrap());
+        let pool = ConnectionPool::new(60);
+
+        let h1 = pool.acquire(&profile, "", None, Some("tab-a")).await.unwrap();
+        let h1_again = pool.acquire(&profile, "", None, Some("tab-a")).await.unwrap();
+        let h2 = pool.acquire(&profile, "", None, Some("tab-b")).await.unwrap();
+        let shared = pool.acquire(&profile, "", None, None).await.unwrap();
+
+        assert!(Arc::ptr_eq(&h1, &h1_again), "同一会话必须复用同一条连接");
+        assert!(!Arc::ptr_eq(&h1, &h2), "不同标签页必须使用不同连接");
+        assert!(!Arc::ptr_eq(&h1, &shared), "共享池连接与会话连接必须分开");
+
+        drop((h1, h1_again, h2, shared));
+        pool.evict_session("tab-a");
+        let keys: Vec<String> = pool.entries.lock().unwrap().keys().cloned().collect();
+        assert!(keys.iter().all(|key| !key.ends_with("::session:tab-a")));
+        assert!(keys.iter().any(|key| key.ends_with("::session:tab-b")));
+
+        pool.disconnect_all();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn evict_session_only_targets_its_own_keys() {
+        let pool = ConnectionPool::new(60);
+        // 只验证 key 匹配规则：不真正建立连接
+        let keys = [
+            pool_key("c", DatabaseKind::MySql, None, Some("query-a")),
+            pool_key("c", DatabaseKind::MySql, None, Some("query-b")),
+            pool_key("c", DatabaseKind::MySql, None, None),
+        ];
+        assert_eq!(keys.iter().filter(|k| k.ends_with("::session:query-a")).count(), 1);
+        assert_eq!(keys.iter().filter(|k| k.ends_with("::session:query-b")).count(), 1);
+        drop(pool);
     }
 }
