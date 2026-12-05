@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "ai-service"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -235,7 +235,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "app-services"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "base64",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "connection-pool"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "core-domain",
  "driver-api",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "connection-store"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "core-domain"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "chrono",
  "hex",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "ai-service",
  "app-services",
@@ -1521,7 +1521,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "driver-api"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "async-trait",
  "core-domain",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "driver-mongodb"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "driver-mysql"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "driver-postgres"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "driver-sqlite"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "async-trait",
  "core-domain",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "export-service"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "core-domain",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "history-store"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "i18n"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "regex",
  "sys-locale",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "metadata-cache"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5306,7 +5306,7 @@ dependencies = [
 
 [[package]]
 name = "secure-store"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5463,7 +5463,7 @@ dependencies = [
 
 [[package]]
 name = "session-manager"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "anyhow",
  "connection-pool",
@@ -5593,7 +5593,7 @@ dependencies = [
 
 [[package]]
 name = "slowlog-parser"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "i18n",
  "regex",
@@ -6389,7 +6389,7 @@ dependencies = [
 
 [[package]]
 name = "ui-theme"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "egui",
 ]
