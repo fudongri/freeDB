@@ -1084,6 +1084,10 @@ struct QueryTabState {
     title: String,
     connection_id: Option<String>,
     database: Option<String>,
+    /// 当前连接方言，用于高亮/折叠等语法相关渲染
+    database_kind: DatabaseKind,
+    /// 上次计算折叠候选时使用的方言（方言变化也要重算）
+    fold_candidates_kind: DatabaseKind,
     sql: String,
     /// 从右侧文件面板打开时对应的磁盘文件；None 表示普通查询页
     file_path: Option<std::path::PathBuf>,
@@ -1157,6 +1161,8 @@ struct QueryTabState {
     /// 生成 fold_display 时的 sql 快照，用于检测是否需要重建
     fold_display_sql_snapshot: String,
     selected_saved_query_id: Option<String>,
+    /// 底部面板布局快照（是否展开/折叠/关闭 + 编辑器高度），布局变化后重新定位已保存查询
+    saved_query_layout_snapshot: Option<(bool, bool, bool, u32)>,
     /// 定位按钮触发的待定位节点 key（树渲染到该行时滚动到可见并清空）
     saved_query_locate_target: Option<String>,
     /// Original SQL text when a saved query was loaded; used to detect modifications.
@@ -1232,6 +1238,8 @@ impl Clone for QueryTabState {
             title: self.title.clone(),
             connection_id: self.connection_id.clone(),
             database: self.database.clone(),
+            database_kind: self.database_kind,
+            fold_candidates_kind: self.fold_candidates_kind,
             sql: self.sql.clone(),
             file_path: self.file_path.clone(),
             file_saved_text: self.file_saved_text.clone(),
@@ -1280,6 +1288,7 @@ impl Clone for QueryTabState {
             fold_display: self.fold_display.clone(),
             fold_display_sql_snapshot: self.fold_display_sql_snapshot.clone(),
             selected_saved_query_id: self.selected_saved_query_id.clone(),
+            saved_query_layout_snapshot: self.saved_query_layout_snapshot,
             saved_query_locate_target: self.saved_query_locate_target.clone(),
             selected_saved_query_sql: self.selected_saved_query_sql.clone(),
             selected_saved_query_connection_id: self.selected_saved_query_connection_id.clone(),
@@ -4445,15 +4454,30 @@ impl eframe::App for DesktopApp {
         self.render_files_entry_dialog(ctx);
         self.render_files_delete_confirm(ctx);
 
-        // Cmd+D: new query tab (优先使用侧栏选中节点的上下文)
+        // Cmd+Shift+D: 在侧栏选中对象上新建查询。
+        // 必须先于 Cmd+D 消费：egui 的快捷键匹配会忽略多余的 Shift，
+        // 否则 Cmd+Shift+D 会先命中 Cmd+D。
+        let new_query_on_node = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                egui::Key::D,
+            ))
+        });
+        if new_query_on_node {
+            self.new_query_on_selected_node();
+        }
+
+        // Cmd+D: new query tab（优先沿用激活标签页的连接/库）
         let new_query = ctx.input_mut(|input| {
             input.consume_shortcut(&egui::KeyboardShortcut::new(
                 egui::Modifiers::COMMAND,
                 egui::Key::D,
-            )) || (input.modifiers.command && input.key_pressed(egui::Key::D))
+            )) || (input.modifiers.command
+                && !input.modifiers.shift
+                && input.key_pressed(egui::Key::D))
         });
         if new_query {
-            self.new_query_from_selected_node();
+            self.new_query_from_context();
         }
 
         // Keyboard shortcut: close current tab with Cmd+W or Cmd+Shift+W
@@ -4627,6 +4651,8 @@ impl QueryTabState {
             title: tr!("查询").into(),
             connection_id,
             database: None,
+            database_kind: DatabaseKind::MySql,
+            fold_candidates_kind: DatabaseKind::MySql,
             sql: String::new(),
             file_path: None,
             file_saved_text: None,
@@ -4674,6 +4700,7 @@ impl QueryTabState {
             fold_display: None,
             fold_display_sql_snapshot: String::new(),
             selected_saved_query_id: None,
+            saved_query_layout_snapshot: None,
             saved_query_locate_target: None,
             selected_saved_query_sql: None,
             selected_saved_query_connection_id: None,
@@ -4716,11 +4743,15 @@ impl QueryTabState {
     fn refresh_folds(&mut self) {
         // 该函数每帧都会被调用；大 SQL 的括号扫描是 O(n²) 级，必须按内容缓存，
         // 否则粘贴/打开大脚本后界面会明显卡死。
-        if self.fold_candidates_sql_snapshot == self.sql {
+        if self.fold_candidates_sql_snapshot == self.sql
+            && self.fold_candidates_kind == self.database_kind
+        {
             return;
         }
         self.fold_candidates_sql_snapshot = self.sql.clone();
-        self.fold_candidates = crate::fold::find_fold_candidates(&self.sql);
+        self.fold_candidates_kind = self.database_kind;
+        self.fold_candidates =
+            crate::fold::find_fold_candidates_for(&self.sql, Some(self.database_kind));
         self.folded.retain(|f| {
             self.fold_candidates.iter().any(|c| {
                 c.open_line == f.open_line && crate::fold::fold_content_hash(&self.sql, c) == f.content_hash

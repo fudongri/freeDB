@@ -133,6 +133,7 @@ fn en(key: &'static str) -> &'static str {
         // ── app.rs toolbar / menus ──
         "新建连接" => "New Connection",
         "新建查询" => "New Query",
+        "在选中对象上新建查询" => "New query on selected item",
         "仅活跃" => "Active",
         "切换侧边栏" => "Toggle Sidebar",
         "折叠侧边栏 ({}+1)" => "Collapse Sidebar ({}+1)",
@@ -1065,6 +1066,7 @@ fn en(key: &'static str) -> &'static str {
         "语句未影响任何行，记录可能已被修改或删除" => "The statement affected 0 rows; the record may have been changed or deleted",
         "SQLite 不支持修改主键或自增属性，请重建表" => "SQLite cannot alter primary keys or auto-increment; rebuild the table instead",
         "createIndex 需要索引键参数" => "createIndex requires an index key argument",
+        "该命令不支持 .limit()/.skip()/.sort()/.project()/.maxTimeMS() 链式调用" => "This command does not support .limit()/.skip()/.sort()/.project()/.maxTimeMS() chaining",
         "文件尚未成功保存，已取消关闭" => "The file was not saved successfully; closing has been cancelled",
         "等待空闲连接超时（30 秒），请检查是否有长时间未完成的查询" => "Timed out waiting for an idle connection (30s); check for long-running queries",
         "网络流意外中断，回答可能不完整" => "Network stream ended unexpectedly; the answer may be incomplete",

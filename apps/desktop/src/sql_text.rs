@@ -14,13 +14,58 @@ pub(crate) fn is_explain_query(sql: &str) -> bool {
 
 pub(crate) fn transform_explain_for_postgres(sql: &str) -> String {
     let trimmed = sql.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("explain") && !lower.contains("format") {
-        let after_explain = &trimmed[7..]; // skip "EXPLAIN"
-        format!("EXPLAIN (FORMAT JSON){}", after_explain)
-    } else {
-        sql.to_string()
+    // 必须用 get：语句以中文/emoji 开头时 [..7] 会切在字符中间直接 panic
+    if !trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("explain")) {
+        return sql.to_string();
     }
+    let rest = trimmed[7..].trim_start();
+
+    // 已有选项括号：把 FORMAT JSON 合并进去，而不是再套一层
+    if let Some(options_body) = rest.strip_prefix('(') {
+        let Some(close) = options_body.find(')') else {
+            return sql.to_string();
+        };
+        let options = &options_body[..close];
+        if options.to_ascii_lowercase().contains("format") {
+            return sql.to_string();
+        }
+        let after = &options_body[close + 1..];
+        let options = options.trim();
+        let merged = if options.is_empty() {
+            "FORMAT JSON".to_string()
+        } else {
+            format!("{options}, FORMAT JSON")
+        };
+        // `EXPLAIN (ANALYZE)SELECT ...` 这种没有空格也必须补一个，否则拼成非法语法
+        let separator = if after.is_empty() || after.starts_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        return format!("EXPLAIN ({merged}){separator}{after}");
+    }
+
+    // 裸关键字形式：EXPLAIN ANALYZE [VERBOSE] stmt
+    let mut after = rest;
+    let mut options: Vec<String> = Vec::new();
+    loop {
+        let word_end = after
+            .find(char::is_whitespace)
+            .unwrap_or(after.len());
+        let word = &after[..word_end];
+        let lower = word.to_ascii_lowercase();
+        if matches!(lower.as_str(), "analyze" | "analyse" | "verbose") {
+            options.push(lower.to_ascii_uppercase());
+            after = after[word_end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if after.is_empty() {
+        return sql.to_string();
+    }
+    options.push("FORMAT JSON".to_string());
+    format!("EXPLAIN ({}) {after}", options.join(", "))
 }
 
 /// 给没有 LIMIT 的只读查询追加默认 LIMIT。
@@ -48,15 +93,21 @@ pub(crate) fn apply_default_row_limit(statement: &str, kind: DatabaseKind) -> Op
     // 只读查询：SELECT，或顶层不含 INSERT/UPDATE/DELETE/MERGE 的 WITH 查询
     let is_select_like = lower.starts_with("select")
         || (lower.starts_with("with")
-            && !contains_top_level_keyword(body, "insert")
-            && !contains_top_level_keyword(body, "update")
-            && !contains_top_level_keyword(body, "delete")
-            && !contains_top_level_keyword(body, "merge"));
+            && !contains_top_level_keyword(body, "insert", kind)
+            && !contains_top_level_keyword(body, "update", kind)
+            && !contains_top_level_keyword(body, "delete", kind)
+            && !contains_top_level_keyword(body, "merge", kind));
     if !is_select_like {
         return None;
     }
-    // 顶层已有 LIMIT，或带行锁（任意位置，规避尾随注释）时不追加
-    if contains_top_level_keyword(body, "limit") {
+    // SELECT ... INTO 会写表/写文件；追加 LIMIT 会悄悄改变写入的数据量
+    if contains_top_level_keyword(body, "into", kind) {
+        return None;
+    }
+    // 顶层已有 LIMIT / FETCH FIRST，或带行锁（任意位置，规避尾随注释）时不追加
+    if contains_top_level_keyword(body, "limit", kind)
+        || contains_top_level_keyword(body, "fetch", kind)
+    {
         return None;
     }
     if [
@@ -64,9 +115,11 @@ pub(crate) fn apply_default_row_limit(statement: &str, kind: DatabaseKind) -> Op
         "for share",
         "for no key update",
         "for key share",
+        // MySQL 的旧式共享锁写法
+        "lock in share mode",
     ]
     .iter()
-    .any(|lock| contains_top_level_keyword(body, lock))
+    .any(|lock| contains_top_level_keyword(body, lock, kind))
         || ends_with_row_lock(&lower)
     {
         return None;
@@ -80,6 +133,7 @@ fn ends_with_row_lock(lower: &str) -> bool {
         || tail.ends_with("for share")
         || tail.ends_with("for no key update")
         || tail.ends_with("for key share")
+        || tail.ends_with("lock in share mode")
     {
         return true;
     }
@@ -90,16 +144,22 @@ fn ends_with_row_lock(lower: &str) -> bool {
 
 /// 在跳过字符串/反引号/注释后查找关键字（大小写不敏感）。
 /// `top_level_only` 为 true 时只在括号外查找。
-fn contains_keyword(sql: &str, keyword: &str, top_level_only: bool) -> bool {
+fn contains_keyword(
+    sql: &str,
+    keyword: &str,
+    top_level_only: bool,
+    kind: DatabaseKind,
+) -> bool {
     let bytes = sql.as_bytes();
     let keyword = keyword.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut block_depth = 0usize;
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut string_backslash = false;
     let mut in_line_comment = false;
-    let mut in_block_comment = false;
     while i < bytes.len() {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied().unwrap_or(0);
@@ -110,9 +170,13 @@ fn contains_keyword(sql: &str, keyword: &str, top_level_only: bool) -> bool {
             i += 1;
             continue;
         }
-        if in_block_comment {
+        if block_depth > 0 {
+            // PostgreSQL 支持嵌套块注释
             if b == b'*' && next == b'/' {
-                in_block_comment = false;
+                block_depth -= 1;
+                i += 2;
+            } else if kind == DatabaseKind::Postgres && b == b'/' && next == b'*' {
+                block_depth += 1;
                 i += 2;
             } else {
                 i += 1;
@@ -120,7 +184,7 @@ fn contains_keyword(sql: &str, keyword: &str, top_level_only: bool) -> bool {
             continue;
         }
         if in_single {
-            if b == b'\\' && next != 0 {
+            if string_backslash && b == b'\\' && next != 0 {
                 i += 2;
                 continue;
             }
@@ -135,51 +199,85 @@ fn contains_keyword(sql: &str, keyword: &str, top_level_only: bool) -> bool {
             continue;
         }
         if in_double {
-            if b == b'\\' && next != 0 {
+            if string_backslash && b == b'\\' && next != 0 {
                 i += 2;
                 continue;
             }
             if b == b'"' {
+                if next == b'"' {
+                    i += 2;
+                    continue;
+                }
                 in_double = false;
             }
             i += 1;
             continue;
         }
         if in_backtick {
+            if string_backslash && b == b'\\' && next != 0 {
+                i += 2;
+                continue;
+            }
             if b == b'`' {
                 in_backtick = false;
             }
             i += 1;
             continue;
         }
+        // PostgreSQL 美元引号整体跳过（函数体里的关键字不算）
+        if kind == DatabaseKind::Postgres
+            && b == b'$'
+            && let Some(end) = dollar_quote_byte_end(sql, i)
+        {
+            i = end;
+            continue;
+        }
         match b {
             b'\'' => {
                 in_single = true;
+                string_backslash = match kind {
+                    DatabaseKind::MySql | DatabaseKind::MongoDb => true,
+                    DatabaseKind::Sqlite => false,
+                    DatabaseKind::Postgres => is_escape_prefix_bytes(bytes, i),
+                };
                 i += 1;
                 continue;
             }
             b'"' => {
                 in_double = true;
+                string_backslash = matches!(kind, DatabaseKind::MySql | DatabaseKind::MongoDb);
                 i += 1;
                 continue;
             }
             b'`' => {
                 in_backtick = true;
+                string_backslash = kind == DatabaseKind::MongoDb;
                 i += 1;
                 continue;
             }
-            b'-' if next == b'-' => {
+            b'-'
+                if next == b'-'
+                    && (kind != DatabaseKind::MySql
+                        || i + 2 >= bytes.len()
+                        || bytes[i + 2].is_ascii_whitespace()) =>
+            {
                 in_line_comment = true;
                 i += 2;
                 continue;
             }
-            b'#' => {
+            // MySQL 的 # 注释；PostgreSQL 的 #> / #>> 是运算符，不能当注释
+            b'#' if kind == DatabaseKind::MySql => {
                 in_line_comment = true;
                 i += 1;
                 continue;
             }
+            b'/' if next == b'/' && kind == DatabaseKind::MongoDb => {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
             b'/' if next == b'*' => {
-                in_block_comment = true;
+                block_depth = 1;
                 i += 2;
                 continue;
             }
@@ -217,14 +315,22 @@ fn contains_keyword(sql: &str, keyword: &str, top_level_only: bool) -> bool {
     false
 }
 
+/// `E'...'` 前缀判断（按字节下标）。
+fn is_escape_prefix_bytes(bytes: &[u8], quote: usize) -> bool {
+    quote > 0
+        && matches!(bytes[quote - 1], b'e' | b'E')
+        && (quote < 2
+            || !(bytes[quote - 2].is_ascii_alphanumeric() || bytes[quote - 2] == b'_'))
+}
+
 /// 只在括号外（顶层）查找关键字。
-fn contains_top_level_keyword(sql: &str, keyword: &str) -> bool {
-    contains_keyword(sql, keyword, true)
+fn contains_top_level_keyword(sql: &str, keyword: &str, kind: DatabaseKind) -> bool {
+    contains_keyword(sql, keyword, true, kind)
 }
 
 /// 在任意深度查找关键字（含 CTE 括号内）。
-fn contains_keyword_at_any_depth(sql: &str, keyword: &str) -> bool {
-    contains_keyword(sql, keyword, false)
+fn contains_keyword_at_any_depth(sql: &str, keyword: &str, kind: DatabaseKind) -> bool {
+    contains_keyword(sql, keyword, false, kind)
 }
 
 /// 「仅查询」模式判定：只放行只读查询语句。
@@ -262,15 +368,20 @@ pub(crate) fn is_query_statement(statement: &str, kind: DatabaseKind) -> bool {
     match first {
         // 带写操作的 WITH 查询（data-modifying CTE）不算查询。
         // 写关键字在括号内（CTE 体里），必须在任意深度查找。
-        "with" => !["insert", "update", "delete", "merge"]
-            .iter()
-            .any(|keyword| contains_keyword_at_any_depth(body, keyword)),
+        "with" => {
+            !["insert", "update", "delete", "merge"]
+                .iter()
+                .any(|keyword| contains_keyword_at_any_depth(body, keyword, kind))
+                // WITH ... SELECT ... INTO 同样会建表（PostgreSQL）
+                && !contains_top_level_keyword(body, "into", kind)
+        }
         // EXPLAIN 只有带 ANALYZE 时才真正执行被解释的语句。
         "explain" => explain_is_read_only(body, kind),
-        // set 只改会话变量（如 SET TIME ZONE），不改数据，放行
-        // prepare/execute/deallocate 是动态 SQL 的会话级语句管理，同样放行
-        "select" | "show" | "describe" | "desc" | "pragma" | "values" | "table"
-        | "set" | "prepare" | "execute" | "deallocate" => true,
+        // SELECT ... INTO 会建表（PG）或写文件（MySQL OUTFILE/DUMPFILE），只读模式拒绝
+        "select" => !contains_top_level_keyword(body, "into", kind),
+        // set 只改会话变量（如 SET TIME ZONE），不改数据，放行；
+        // PRAGMA（SQLite 可写）、PREPARE/EXECUTE/DEALLOCATE（可携带 DML）不再放行
+        "show" | "describe" | "desc" | "values" | "table" | "set" => true,
         _ => false,
     }
 }
@@ -288,7 +399,9 @@ fn explain_is_read_only(statement: &str, kind: DatabaseKind) -> bool {
     if let Some(options) = rest.strip_prefix('(')
         && let Some(close) = options.find(')')
     {
-        analyze = options[..close].contains("analyze");
+        // PostgreSQL 同时接受 ANALYZE 与 ANALYSE 两种拼写
+        let options_lower = options[..close].to_ascii_lowercase();
+        analyze = options_lower.contains("analyze") || options_lower.contains("analyse");
         rest = options[close + 1..].trim_start();
     }
     // 跳过裸关键字 analyze / analyse / verbose
@@ -353,6 +466,10 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
     let mut in_backtick = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut block_comment_depth = 0usize;
+    // 当前引号内是否把反斜杠当转义符：MySQL/Mongo 是，PG 标准字符串与 SQLite 不是，
+    // PG 只有 E'...' 前缀才按反斜杠转义。
+    let mut quote_backslash = false;
     let mut delimiter: String = ";".to_string();
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
@@ -375,9 +492,7 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
                 && next == '-'
                 && (!matches!(database_kind, DatabaseKind::MySql)
                     || i + 2 >= chars.len()
-                    || chars[i + 2] == ' '
-                    || chars[i + 2] == '\t'
-                    || chars[i + 2] == '\n')
+                    || chars[i + 2].is_ascii_whitespace())
             {
                 // 注释是语句文本的一部分：保留原文，保证"执行的 SQL == 编辑器里的 SQL"，
                 // 也避免把 MySQL 优化器 hint（/*+ ... */）静默删掉。
@@ -407,6 +522,7 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
                 current.push('/');
                 current.push('*');
                 in_block_comment = true;
+                block_comment_depth = 1;
                 i += 2;
                 continue;
             }
@@ -425,9 +541,17 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
 
         if in_block_comment {
             current.push(ch);
-            if ch == '*' && next == '/' {
+            // PostgreSQL 支持嵌套块注释，必须按深度结束，否则注释里的 ; 会被切句
+            if database_kind == DatabaseKind::Postgres && ch == '/' && next == '*' {
+                block_comment_depth += 1;
                 current.push(next);
-                in_block_comment = false;
+                i += 2;
+            } else if ch == '*' && next == '/' {
+                block_comment_depth = block_comment_depth.saturating_sub(1);
+                current.push(next);
+                if block_comment_depth == 0 {
+                    in_block_comment = false;
+                }
                 i += 2;
             } else {
                 i += 1;
@@ -436,7 +560,7 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
         }
 
         if in_single_quote {
-            if ch == '\\' {
+            if quote_backslash && ch == '\\' {
                 current.push(ch);
                 current.push(next);
                 i += 2;
@@ -452,7 +576,7 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
         }
 
         if in_double_quote {
-            if ch == '\\' {
+            if quote_backslash && ch == '\\' {
                 current.push(ch);
                 current.push(next);
                 i += 2;
@@ -468,7 +592,11 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
         }
 
         if in_backtick {
-            if ch == '`' {
+            if quote_backslash && ch == '\\' {
+                current.push(ch);
+                current.push(next);
+                i += 2;
+            } else if ch == '`' {
                 in_backtick = false;
                 current.push(ch);
                 i += 1;
@@ -495,14 +623,24 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
         // 普通模式
         if ch == '\'' {
             in_single_quote = true;
+            quote_backslash = match database_kind {
+                DatabaseKind::MySql | DatabaseKind::MongoDb => true,
+                // PostgreSQL 只有 E'...' 前缀字符串使用反斜杠转义
+                DatabaseKind::Postgres => is_escape_string_prefix(&chars, i),
+                DatabaseKind::Sqlite => false,
+            };
             current.push(ch);
             i += 1;
         } else if ch == '"' {
             in_double_quote = true;
+            // MySQL 双引号是字符串（默认模式）；PG/SQLite 是标识符，反斜杠不转义
+            quote_backslash = matches!(database_kind, DatabaseKind::MySql | DatabaseKind::MongoDb);
             current.push(ch);
             i += 1;
         } else if ch == '`' {
             in_backtick = true;
+            // Mongo 的反引号是 JS 模板字符串；MySQL/SQLite 是标识符
+            quote_backslash = database_kind == DatabaseKind::MongoDb;
             current.push(ch);
             i += 1;
         } else if ch == '\n' {
@@ -590,6 +728,58 @@ pub(crate) fn split_sql_statements_for(sql: &str, database_kind: DatabaseKind) -
     statements
 }
 
+/// PostgreSQL 美元引号（`$$...$$` / `$tag$...$tag$`）的结束字节位置。
+/// 返回 `Some(end)` 表示从 `start` 开始是一段美元引号，`end` 为闭合标签之后。
+/// `$1` 这类参数不会误判（标签后必须紧跟 `$`）。
+pub(crate) fn dollar_quote_byte_end(sql: &str, start: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    // PostgreSQL 标识符允许 $，`a$b$` 是标识符而不是美元引号；
+    // 引号前必须是分隔符（空白/括号/运算符等）。
+    if start > 0 {
+        let previous = bytes[start - 1];
+        if previous.is_ascii_alphanumeric() || previous == b'_' || previous == b'$' || previous >= 0x80 {
+            return None;
+        }
+    }
+    let mut tag_end = start + 1;
+    while tag_end < bytes.len()
+        && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_')
+    {
+        tag_end += 1;
+    }
+    if bytes.get(tag_end) != Some(&b'$') {
+        return None;
+    }
+    let tag = &sql[start..=tag_end];
+    let body_start = tag_end + 1;
+    if tag.len() == 2 {
+        sql[body_start..]
+            .find("$$")
+            .map(|offset| body_start + offset + 2)
+    } else {
+        sql[body_start..]
+            .find(tag)
+            .map(|offset| body_start + offset + tag.len())
+    }
+}
+
+/// `E'...'` / `e'...'`：PostgreSQL 的转义字符串前缀。
+fn is_escape_string_prefix(chars: &[char], quote_index: usize) -> bool {
+    if quote_index == 0 {
+        return false;
+    }
+    let prev = chars[quote_index - 1];
+    if prev != 'e' && prev != 'E' {
+        return false;
+    }
+    // 前缀必须是独立 token（避免把 `table'...'` 里的 e 当成前缀）
+    quote_index < 2
+        || !chars[quote_index - 2].is_ascii_alphanumeric() && chars[quote_index - 2] != '_'
+}
+
 /// 检测并应用 DELIMITER 命令；命中时把命令之后的内容保留在 current 中。
 pub(crate) fn dollar_quoted_span_pub(chars: &[char], i: usize) -> Option<(usize, usize)> {
     dollar_quoted_span(chars, i)
@@ -600,6 +790,13 @@ pub(crate) fn dollar_quoted_span_pub(chars: &[char], i: usize) -> Option<(usize,
 fn dollar_quoted_span(chars: &[char], i: usize) -> Option<(usize, usize)> {
     if chars.get(i) != Some(&'$') {
         return None;
+    }
+    // PostgreSQL 标识符允许 $：`a$b$` 是标识符，不是美元引号。
+    if i > 0 {
+        let previous = chars[i - 1];
+        if previous.is_alphanumeric() || previous == '_' || previous == '$' {
+            return None;
+        }
     }
     let mut j = i + 1;
     while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
@@ -859,5 +1056,177 @@ mod tests {
             "WITH x AS (SELECT 1) SELECT * FROM x",
             DatabaseKind::Postgres
         ));
+    }
+
+    #[test]
+    fn statement_split_uses_dialect_string_escapes() {
+        use core_domain::DatabaseKind;
+        // PostgreSQL / SQLite：反斜杠是普通字符，`\'` 处字符串结束 → 两条语句
+        for kind in [DatabaseKind::Postgres, DatabaseKind::Sqlite] {
+            let stmts = split_sql_statements_for("SELECT 'a\\'; SELECT 2;", kind);
+            assert_eq!(stmts.len(), 2, "{kind:?}: {stmts:?}");
+        }
+        // MySQL：`\'` 是转义引号，字符串未闭合 → 只有一条
+        let stmts = split_sql_statements_for("SELECT 'a\\'; SELECT 2;", DatabaseKind::MySql);
+        assert_eq!(stmts.len(), 1, "{stmts:?}");
+
+        // PostgreSQL E'...'：`\'` 是转义引号，后面的 ' 才闭合
+        let stmts = split_sql_statements_for("SELECT E'a\\'b'; SELECT 2;", DatabaseKind::Postgres);
+        assert_eq!(stmts.len(), 2, "{stmts:?}");
+    }
+
+    #[test]
+    fn pg_explain_options_are_merged() {
+        assert_eq!(
+            transform_explain_for_postgres("EXPLAIN ANALYZE SELECT 1"),
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"
+        );
+        assert_eq!(
+            transform_explain_for_postgres("EXPLAIN (ANALYZE, BUFFERS) SELECT 1"),
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1"
+        );
+        assert_eq!(
+            transform_explain_for_postgres("EXPLAIN (FORMAT JSON) SELECT 1"),
+            "EXPLAIN (FORMAT JSON) SELECT 1"
+        );
+        assert_eq!(
+            transform_explain_for_postgres("EXPLAIN SELECT 1"),
+            "EXPLAIN (FORMAT JSON) SELECT 1"
+        );
+        assert_eq!(
+            transform_explain_for_postgres("SELECT 1"),
+            "SELECT 1"
+        );
+    }
+
+    #[test]
+    fn fetch_first_is_not_given_another_limit() {
+        use core_domain::DatabaseKind;
+        assert!(
+            apply_default_row_limit("SELECT * FROM t FETCH FIRST 10 ROWS ONLY", DatabaseKind::Postgres)
+                .is_none(),
+            "数据库已用 FETCH FIRST 限制行数，再追加 LIMIT 会是语法错误"
+        );
+    }
+
+    #[test]
+    fn query_only_rejects_session_and_file_primitives() {
+        use core_domain::DatabaseKind;
+        for sql in [
+            "PRAGMA writable_schema = ON",
+            "PREPARE stmt1 FROM @sql1",
+            "EXECUTE stmt1",
+            "EXECUTE IMMEDIATE 'select 1'",
+            "DEALLOCATE PREPARE stmt1",
+            "SELECT * INTO new_table FROM t",
+            "WITH x AS (SELECT 1) SELECT * INTO new_table FROM x",
+            "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+        ] {
+            assert!(!is_query_statement(sql, DatabaseKind::MySql), "{sql} 不应被当作只读查询");
+        }
+        assert!(is_query_statement("SELECT * FROM t", DatabaseKind::Postgres));
+    }
+
+    #[test]
+    fn explain_transform_tolerates_non_ascii_prefix() {
+        // 回归：旧实现用 trimmed[..7] 判断前缀，中文开头会切在字符中间 panic
+        let sql = "中文中文 SELECT 1";
+        assert_eq!(transform_explain_for_postgres(sql), sql);
+    }
+
+    #[test]
+    fn postgres_nested_block_comments_keep_statement_together() {
+        use core_domain::DatabaseKind;
+        let sql = "/* outer /* inner */ SELECT 1; */\nSELECT 2;";
+        let postgres = split_sql_statements_for(sql, DatabaseKind::Postgres);
+        assert_eq!(postgres.len(), 1, "PG 嵌套注释内的分号不应切句: {postgres:?}");
+        // MySQL 不支持嵌套注释，第一个 */ 就结束注释
+        let mysql = split_sql_statements_for(sql, DatabaseKind::MySql);
+        assert!(mysql.len() > 1, "{mysql:?}");
+    }
+
+    #[test]
+    fn dollar_sign_inside_identifier_is_not_a_quote() {
+        use core_domain::DatabaseKind;
+        // `a$b$` 是合法标识符；旧实现会把它当成 $b$ 美元引号，
+        // 并跨过中间的分号，把两条语句合并成一条。
+        let sql = "SELECT a$b$ FROM t; SELECT $b$;";
+        let postgres = split_sql_statements_for(sql, DatabaseKind::Postgres);
+        assert_eq!(postgres.len(), 2, "标识符里的 $ 不应开启美元引号: {postgres:?}");
+    }
+
+    #[test]
+    fn pg_hash_operator_does_not_hide_limit() {
+        use core_domain::DatabaseKind;
+        // PostgreSQL 的 #>> 是运算符，不是注释；否则 LIMIT 会被当成注释内容，
+        // 导致再追加一个 LIMIT 变成语法错误
+        assert!(
+            apply_default_row_limit(
+                "SELECT data #>> '{a}' FROM t LIMIT 5",
+                DatabaseKind::Postgres
+            )
+            .is_none()
+        );
+        let appended = apply_default_row_limit(
+            "SELECT data #>> '{a}' FROM t",
+            DatabaseKind::Postgres,
+        );
+        assert!(appended.is_some(), "没有 LIMIT 时仍应追加默认行数限制");
+    }
+
+    #[test]
+    fn pg_dollar_body_keywords_are_ignored_by_query_only() {
+        use core_domain::DatabaseKind;
+        assert!(
+            is_query_statement(
+                "WITH x AS (SELECT $$ delete $$ AS s) SELECT * FROM x",
+                DatabaseKind::Postgres
+            ),
+            "美元引号里的 delete 是普通文本，不是写语句"
+        );
+    }
+
+    #[test]
+    fn select_into_is_not_limited() {
+        use core_domain::DatabaseKind;
+        assert!(
+            apply_default_row_limit("SELECT * INTO new_t FROM t", DatabaseKind::Postgres)
+                .is_none(),
+            "SELECT ... INTO 会写表，不能追加 LIMIT 改变写入行数"
+        );
+        assert!(
+            apply_default_row_limit(
+                "WITH x AS (SELECT 1) SELECT * INTO new_t FROM x",
+                DatabaseKind::Postgres
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn explain_option_merge_keeps_statement_separated() {
+        assert_eq!(
+            transform_explain_for_postgres("EXPLAIN (ANALYZE)SELECT 1"),
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"
+        );
+    }
+
+    #[test]
+    fn explain_analyze_british_spelling_is_detected() {
+        use core_domain::DatabaseKind;
+        assert!(
+            !is_query_statement("EXPLAIN (ANALYSE) DELETE FROM t", DatabaseKind::Postgres),
+            "ANALYSE 拼写同样会真正执行语句"
+        );
+    }
+
+    #[test]
+    fn mysql_share_lock_is_not_limited() {
+        use core_domain::DatabaseKind;
+        assert!(
+            apply_default_row_limit("SELECT * FROM t LOCK IN SHARE MODE", DatabaseKind::MySql)
+                .is_none(),
+            "行锁子句后追加 LIMIT 在 MySQL 上是语法错误"
+        );
     }
 }

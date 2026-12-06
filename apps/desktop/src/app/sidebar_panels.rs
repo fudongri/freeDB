@@ -6,6 +6,26 @@ use super::*;
 use super::style::*;
 use i18n::tr;
 
+/// 把已保存查询树定位到当前选中的条目：
+/// 展开祖先路径只写内存（不落盘展开状态），滚动完成后由行渲染清空定位标记。
+pub(super) fn request_saved_query_locate(tab: &mut QueryTabState) {
+    let Some(entry) = tab
+        .selected_saved_query_id
+        .as_deref()
+        .and_then(|id| tab.all_saved_queries.iter().find(|entry| entry.id == *id))
+        .cloned()
+    else {
+        return;
+    };
+    tab.saved_query_tree_collapsed
+        .remove(&conn_node_key(&entry.connection_id));
+    if let Some(database) = &entry.database {
+        tab.saved_query_tree_collapsed
+            .remove(&db_node_key(&entry.connection_id, database));
+    }
+    tab.saved_query_locate_target = Some(format!("query:{}", entry.id));
+}
+
 /// 已保存查询折叠面板
 pub(super) fn render_saved_queries_panel(
     ui: &mut egui::Ui,
@@ -93,18 +113,7 @@ pub(super) fn render_saved_queries_panel(
                         .tint(chrome.weak_text)
                         .paint_at(ui, egui::Rect::from_center_size(l_rect.center() + egui::vec2(0.0, 1.0), egui::vec2(16.0, 16.0)));
                     if l_resp.clicked() {
-                        let target_entry = tab.selected_saved_query_id.as_deref().and_then(|id| {
-                            tab.all_saved_queries.iter().find(|e| e.id == *id)
-                        });
-                        if let Some(entry) = target_entry {
-                            let conn_key = conn_node_key(&entry.connection_id);
-                            tab.saved_query_tree_collapsed.remove(&conn_key);
-                            if let Some(db) = &entry.database {
-                                tab.saved_query_tree_collapsed.remove(&db_node_key(&entry.connection_id, db));
-                            }
-                            // 展开祖先路径只写内存（不落盘展开状态），滚动完成后清空定位标记
-                            tab.saved_query_locate_target = Some(format!("query:{}", entry.id));
-                        }
+                        request_saved_query_locate(tab);
                     }
                 });
             });

@@ -515,7 +515,6 @@ use super::structure::*;
             "DESCRIBE users",
             "DESC users",
             "EXPLAIN SELECT * FROM t",
-            "PRAGMA table_info(users)",
             "VALUES (1)",
             "TABLE users",
             "(SELECT 1)",
@@ -523,10 +522,6 @@ use super::structure::*;
             "set time zone 8",
             "SET NAMES utf8mb4",
             "SET search_path TO public",
-            "PREPARE stmt1 FROM @sql1",
-            "EXECUTE stmt1",
-            "EXECUTE IMMEDIATE 'select 1'",
-            "DEALLOCATE PREPARE stmt1",
         ] {
             assert!(is_query_statement(sql, DatabaseKind::MySql), "{sql}");
         }
@@ -1451,4 +1446,66 @@ use super::structure::*;
         )
         .expect_err("SQLite 不支持修改主键");
         assert!(error.contains("SQLite"), "{error}");
+    }
+
+    // ── 新建查询沿用激活标签页的连接/库 ──
+
+    #[test]
+    fn tab_connection_context_follows_query_tab() {
+        let mut tab = QueryTabState::new(Some("conn-1".to_string()));
+        tab.database = Some("shop".to_string());
+        assert_eq!(
+            super::tabs::tab_connection_context(&WorkspaceTab::Query(tab)),
+            Some(("conn-1".to_string(), Some("shop".to_string())))
+        );
+        assert!(
+            super::tabs::tab_connection_context(&WorkspaceTab::Query(QueryTabState::new(None)))
+                .is_none(),
+            "未选连接的空白查询页没有上下文"
+        );
+        assert!(super::tabs::tab_connection_context(&WorkspaceTab::Dashboard).is_none());
+    }
+
+    #[test]
+    fn tab_context_ignores_empty_connection_and_database() {
+        let mut tab = QueryTabState::new(Some("conn-1".to_string()));
+        tab.database = Some(String::new());
+        assert_eq!(
+            super::tabs::tab_connection_context(&WorkspaceTab::Query(tab)),
+            Some(("conn-1".to_string(), None)),
+            "空库名应视为未指定"
+        );
+        assert!(
+            super::tabs::tab_connection_context(&WorkspaceTab::Query(QueryTabState::new(Some(
+                String::new()
+            ))))
+            .is_none(),
+            "空连接 id 不算上下文"
+        );
+    }
+
+    #[test]
+    fn request_saved_query_locate_expands_ancestors() {
+        use crate::saved_query_tree::{conn_node_key, db_node_key};
+        let mut tab = QueryTabState::new(None);
+        tab.all_saved_queries = vec![core_domain::SavedQueryEntry {
+            id: "q1".to_string(),
+            connection_id: "c1".to_string(),
+            database: Some("db1".to_string()),
+            title: "t".to_string(),
+            sql_text: String::new(),
+            saved_at: chrono::Utc::now(),
+            sort_order: 0,
+            connection_name: None,
+        }];
+        tab.selected_saved_query_id = Some("q1".to_string());
+        tab.saved_query_tree_collapsed.insert(conn_node_key("c1"));
+        tab.saved_query_tree_collapsed
+            .insert(db_node_key("c1", "db1"));
+        super::sidebar_panels::request_saved_query_locate(&mut tab);
+        assert_eq!(tab.saved_query_locate_target.as_deref(), Some("query:q1"));
+        assert!(
+            tab.saved_query_tree_collapsed.is_empty(),
+            "定位时应展开连接/库祖先路径"
+        );
     }

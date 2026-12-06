@@ -14,15 +14,21 @@ pub(super) fn sql_highlight_job_with_word_wrap(
     max_width: f32,
     dark_variant: ui_theme::DarkVariant,
     light_variant: ui_theme::LightVariant,
+    kind: Option<DatabaseKind>,
 ) -> egui::text::LayoutJob {
-    let mut job = sql_highlight_job_with_font_size(sql, visuals, 13.0, dark_variant, light_variant);
+    let mut job = sql_highlight_job_with_font_size(sql, visuals, 13.0, dark_variant, light_variant, kind);
     job.wrap.max_width = max_width;
     job
 }
 
-pub(super) fn sql_highlight_job_with_word_wrap_from_ui(ui: &egui::Ui, sql: &str, max_width: f32) -> egui::text::LayoutJob {
+pub(super) fn sql_highlight_job_with_word_wrap_from_ui(
+    ui: &egui::Ui,
+    sql: &str,
+    max_width: f32,
+    kind: Option<DatabaseKind>,
+) -> egui::text::LayoutJob {
     let (dv, lv) = read_theme_variants(ui);
-    sql_highlight_job_with_word_wrap(sql, ui.visuals(), max_width, dv, lv)
+    sql_highlight_job_with_word_wrap(sql, ui.visuals(), max_width, dv, lv, kind)
 }
 
 pub(super) fn sql_highlight_job_with_font_size(
@@ -31,6 +37,7 @@ pub(super) fn sql_highlight_job_with_font_size(
     font_size: f32,
     dark_variant: ui_theme::DarkVariant,
     light_variant: ui_theme::LightVariant,
+    kind: Option<DatabaseKind>,
 ) -> egui::text::LayoutJob {
     let palette = editor_palette(visuals, dark_variant, light_variant);
     let mut job = egui::text::LayoutJob::default();
@@ -60,6 +67,7 @@ pub(super) fn sql_highlight_job_with_font_size(
         ..Default::default()
     };
 
+    let kind = kind.unwrap_or(DatabaseKind::MySql);
     let keywords = [
         "SELECT", "FROM", "WHERE", "ORDER", "BY", "GROUP", "HAVING", "LIMIT", "INSERT", "INTO",
         "VALUES", "UPDATE", "SET", "DELETE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON",
@@ -80,14 +88,21 @@ pub(super) fn sql_highlight_job_with_font_size(
         "CASCADE", "RESTRICT", "GRANT", "REVOKE", "TRIGGER", "EVENT", "REPLACE",
         "TEMPORARY", "RENAME", "TRUNCATE", "EXPLAIN", "DESCRIBE", "SHOW", "USE",
     ];
+    let dialect_keywords: &[&str] = match kind {
+        DatabaseKind::Postgres => POSTGRES_KEYWORDS,
+        DatabaseKind::Sqlite => SQLITE_KEYWORDS,
+        DatabaseKind::MySql => &[],
+        DatabaseKind::MongoDb => &[],
+    };
 
     let mut i = 0;
-    let bytes = sql.as_bytes();
-    while i < bytes.len() {
+    while i < sql.len() {
         let ch = sql[i..].chars().next().unwrap_or_default();
         let ch_len = ch.len_utf8();
+        let rest = &sql[i..];
 
-        if ch == '-' && (sql[i..].starts_with("-- ") || sql[i..].starts_with("--\n") || &sql[i..] == "--") {
+        // 行注释：MySQL 是 `-- ` / `#`，PG/SQLite 是 `--`，Mongo 是 `//`
+        if is_line_comment_start(sql, i, kind) {
             let end = sql[i..]
                 .find('\n')
                 .map(|offset| i + offset)
@@ -97,59 +112,43 @@ pub(super) fn sql_highlight_job_with_font_size(
             continue;
         }
 
-        if ch == '/' && sql[i..].starts_with("//") {
-            let end = sql[i..]
-                .find('\n')
-                .map(|offset| i + offset)
-                .unwrap_or(sql.len());
+        // 块注释（PostgreSQL 支持嵌套）
+        if rest.starts_with("/*") {
+            let end = block_comment_end(sql, i, kind);
             job.append(&sql[i..end], 0.0, comment.clone());
             i = end;
             continue;
         }
 
-        if ch == '#' {
-            let end = sql[i..]
-                .find('\n')
-                .map(|offset| i + offset)
-                .unwrap_or(sql.len());
-            job.append(&sql[i..end], 0.0, comment.clone());
-            i = end;
-            continue;
-        }
-
-        if ch == '/' && sql[i..].starts_with("/*") {
-            let end = sql[i + 2..]
-                .find("*/")
-                .map(|offset| i + 4 + offset)
-                .unwrap_or(sql.len());
-            job.append(&sql[i..end], 0.0, comment.clone());
-            i = end;
-            continue;
-        }
-
-        if ch == '\'' || ch == '"' || ch == '`' {
-            let quote = ch;
-            let mut end = i + ch_len;
-            while end < sql.len() {
-                let next = sql[end..].chars().next().unwrap_or_default();
-                end += next.len_utf8();
-                if next == quote {
-                    break;
-                }
-            }
+        // PostgreSQL 美元引号：$$...$$ / $tag$...$tag$
+        if kind == DatabaseKind::Postgres
+            && ch == '$'
+            && let Some(end) = crate::sql_text::dollar_quote_byte_end(sql, i)
+        {
             job.append(&sql[i..end], 0.0, string.clone());
             i = end;
             continue;
         }
 
-        if ch.is_ascii_digit() {
+        if ch == '\'' || ch == '"' || ch == '`' {
+            let backslash = quote_uses_backslash(sql, i, ch, kind);
+            let end = scan_quoted(sql, i, ch, backslash);
+            job.append(&sql[i..end], 0.0, string.clone());
+            i = end;
+            continue;
+        }
+
+        if ch.is_ascii_digit()
+            || (ch == '.' && sql[i + ch_len..].starts_with(|c: char| c.is_ascii_digit()))
+        {
             let mut end = i + ch_len;
             while end < sql.len() {
                 let next = sql[end..].chars().next().unwrap_or_default();
-                if !(next.is_ascii_digit() || next == '.') {
+                if next.is_ascii_alphanumeric() || next == '.' || next == '_' {
+                    end += next.len_utf8();
+                } else {
                     break;
                 }
-                end += next.len_utf8();
             }
             job.append(&sql[i..end], 0.0, number.clone());
             i = end;
@@ -167,11 +166,14 @@ pub(super) fn sql_highlight_job_with_font_size(
             }
             let token = &sql[i..end];
             let upper = token.to_ascii_uppercase();
-            if keywords.contains(&upper.as_str()) {
-                job.append(token, 0.0, keyword.clone());
+            let format = if keywords.contains(&upper.as_str())
+                || dialect_keywords.contains(&upper.as_str())
+            {
+                keyword.clone()
             } else {
-                job.append(token, 0.0, default.clone());
-            }
+                default.clone()
+            };
+            job.append(token, 0.0, format);
             i = end;
             continue;
         }
@@ -179,8 +181,111 @@ pub(super) fn sql_highlight_job_with_font_size(
         job.append(&sql[i..i + ch_len], 0.0, default.clone());
         i += ch_len;
     }
-
     job
+}
+
+/// PostgreSQL / SQLite 常用但通用表里没有的关键字。
+const POSTGRES_KEYWORDS: &[&str] = &[
+    "RETURNING", "CONFLICT", "LATERAL", "ILIKE", "SIMILAR", "MATERIALIZED", "GENERATED",
+    "IDENTITY", "OVER", "FILTER", "WITHIN", "GROUPS", "TIES", "NULLS", "DO", "VACUUM",
+    "ANALYZE", "COPY", "TABLESAMPLE", "JSONB", "UUID", "SERIAL", "BIGSERIAL", "TIMESTAMPTZ",
+    "INTERVAL", "ANY", "SOME", "ARRAY", "EXCLUDED", "CONCURRENTLY", "OWNED", "CASCADE",
+];
+
+const SQLITE_KEYWORDS: &[&str] = &[
+    "PRAGMA", "ATTACH", "DETACH", "WITHOUT", "ROWID", "STRICT", "UPSERT", "CONFLICT",
+    "RETURNING", "GENERATED", "ALWAYS", "VIRTUAL", "REINDEX", "ABORT", "FAIL", "IGNORE",
+];
+
+/// 行注释起点（按方言）。
+fn is_line_comment_start(sql: &str, i: usize, kind: DatabaseKind) -> bool {
+    let rest = &sql[i..];
+    match kind {
+        DatabaseKind::MySql => {
+            rest.starts_with('#')
+                || (rest.starts_with("--")
+                    && (rest.len() == 2 || rest.as_bytes()[2].is_ascii_whitespace()))
+        }
+        DatabaseKind::Postgres | DatabaseKind::Sqlite => rest.starts_with("--"),
+        DatabaseKind::MongoDb => rest.starts_with("//"),
+    }
+}
+
+/// 块注释结束位置（返回 `*/` 之后的 byte 下标）。PostgreSQL 支持嵌套。
+fn block_comment_end(sql: &str, start: usize, kind: DatabaseKind) -> usize {
+    let mut depth = 1usize;
+    let mut i = start + 2;
+    while i < sql.len() {
+        if sql[i..].starts_with("*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+            continue;
+        }
+        if kind == DatabaseKind::Postgres && sql[i..].starts_with("/*") {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        i += sql[i..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+    }
+    sql.len()
+}
+
+/// 当前引号内是否把反斜杠当转义符。
+fn quote_uses_backslash(sql: &str, quote_byte: usize, quote: char, kind: DatabaseKind) -> bool {
+    match quote {
+        '\'' => match kind {
+            DatabaseKind::MySql | DatabaseKind::MongoDb => true,
+            DatabaseKind::Sqlite => false,
+            // PostgreSQL 只有 E'...' 前缀字符串使用反斜杠
+            DatabaseKind::Postgres => {
+                let bytes = sql.as_bytes();
+                quote_byte >= 1
+                    && matches!(bytes[quote_byte - 1], b'e' | b'E')
+                    && (quote_byte < 2
+                        || !(bytes[quote_byte - 2].is_ascii_alphanumeric()
+                            || bytes[quote_byte - 2] == b'_'))
+            }
+        },
+        '"' => matches!(kind, DatabaseKind::MySql | DatabaseKind::MongoDb),
+        _ => kind == DatabaseKind::MongoDb,
+    }
+}
+
+/// 扫描一段引号内容，返回闭合引号之后的 byte 下标。
+fn scan_quoted(sql: &str, start: usize, quote: char, backslash: bool) -> usize {
+    let mut i = start + quote.len_utf8();
+    while i < sql.len() {
+        let ch = sql[i..].chars().next().unwrap_or_default();
+        let len = ch.len_utf8();
+        if backslash && ch == '\\' {
+            i += len
+                + sql[i + len..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(0);
+            continue;
+        }
+        if ch == quote {
+            let next = i + len;
+            // '' / "" / `` 成对转义，仍在字符串内
+            if sql[next..].starts_with(quote) {
+                i = next + quote.len_utf8();
+                continue;
+            }
+            return next;
+        }
+        i += len;
+    }
+    sql.len()
 }
 
 pub(super) fn check_autocomplete_triggers(
@@ -402,6 +507,8 @@ pub(super) fn render_query_editor(
     loading_autocomplete_columns: &HashSet<String>,
 ) {
     // ── 折叠：刷新候选 + 渲染前安全展开 + 构造显示文本 ──
+    // 方言用于折叠与高亮（PG 的 $$ / 注释规则、SQLite 的字符串规则等）
+    tab.database_kind = db_kind.unwrap_or(DatabaseKind::MySql);
     tab.refresh_folds();
 
     // 渲染前安全展开：光标/选区/额外光标命中折叠区 → 移除对应折叠
@@ -572,6 +679,7 @@ pub(super) fn render_query_editor(
             data.get_temp::<(
                 u64,
                 bool,
+                Option<DatabaseKind>,
                 ui_theme::DarkVariant,
                 ui_theme::LightVariant,
                 u32,
@@ -579,9 +687,10 @@ pub(super) fn render_query_editor(
             )>(highlight_cache_id)
         });
         let mut job = match cached {
-            Some((hash, cached_dark, cached_dv, cached_lv, cached_line_h, job))
+            Some((hash, cached_dark, cached_kind, cached_dv, cached_lv, cached_line_h, job))
                 if hash == text_hash
                     && cached_dark == dark
+                    && cached_kind == db_kind
                     && cached_dv == dv
                     && cached_lv == lv
                     && cached_line_h == line_height_bits =>
@@ -595,6 +704,7 @@ pub(super) fn render_query_editor(
                     13.0,
                     dv,
                     lv,
+                    db_kind,
                 );
                 for section in &mut job.sections {
                     section.format.line_height = Some(gutter_row_height);
@@ -605,7 +715,7 @@ pub(super) fn render_query_editor(
                 ui.data_mut(|data| {
                     data.insert_temp(
                         highlight_cache_id,
-                        (text_hash, dark, dv, lv, line_height_bits, job.clone()),
+                        (text_hash, dark, db_kind, dv, lv, line_height_bits, job.clone()),
                     )
                 });
                 job
@@ -3050,4 +3160,88 @@ pub(super) fn current_line_number(sql: &str, cursor_range: Option<egui::text::CC
         }
     }
     line
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+    use ui_theme::{DarkVariant, LightVariant};
+
+    fn color_at(job: &egui::text::LayoutJob, needle: &str) -> Option<egui::Color32> {
+        let start = job.text.find(needle)?;
+        job.sections
+            .iter()
+            .find(|section| section.byte_range.contains(&start))
+            .map(|section| section.format.color)
+    }
+
+    fn highlight(sql: &str, kind: DatabaseKind) -> egui::text::LayoutJob {
+        sql_highlight_job_with_font_size(
+            sql,
+            &egui::Visuals::dark(),
+            13.0,
+            DarkVariant::Standard,
+            LightVariant::Standard,
+            Some(kind),
+        )
+    }
+
+    #[test]
+    fn line_comments_follow_dialect() {
+        let palette = editor_palette(
+            &egui::Visuals::dark(),
+            DarkVariant::Standard,
+            LightVariant::Standard,
+        );
+        let postgres = highlight("SELECT 1 --x\n", DatabaseKind::Postgres);
+        assert_eq!(
+            color_at(&postgres, "--x"),
+            Some(palette.comment),
+            "PostgreSQL 的 --x（无空格）也是注释"
+        );
+        let mysql = highlight("SELECT 1 --x\n", DatabaseKind::MySql);
+        assert_ne!(
+            color_at(&mysql, "--x"),
+            Some(palette.comment),
+            "MySQL 要求 -- 后跟空白才算注释"
+        );
+    }
+
+    #[test]
+    fn dollar_quotes_and_doubled_quotes_stay_one_string_token() {
+        let palette = editor_palette(
+            &egui::Visuals::dark(),
+            DarkVariant::Standard,
+            LightVariant::Standard,
+        );
+        let postgres = highlight("SELECT $$a'b$$;", DatabaseKind::Postgres);
+        assert_eq!(color_at(&postgres, "$$a'b$$"), Some(palette.string));
+
+        let doubled = highlight("SELECT 'It''s' FROM t", DatabaseKind::Postgres);
+        let section = doubled
+            .sections
+            .iter()
+            .find(|section| doubled.text[section.byte_range.clone()].contains("It''s"))
+            .expect("应包含 'It''s' 片段");
+        assert_eq!(section.format.color, palette.string);
+        assert!(
+            doubled.text[section.byte_range.clone()].contains("It''s"),
+            "成对引号必须留在同一个字符串 token 内"
+        );
+    }
+
+    #[test]
+    fn backtick_and_backslash_follow_dialect() {
+        let palette = editor_palette(
+            &egui::Visuals::dark(),
+            DarkVariant::Standard,
+            LightVariant::Standard,
+        );
+        // MySQL：反引号标识符 + 反斜杠转义
+        let mysql = highlight("SELECT `a``b` FROM t", DatabaseKind::MySql);
+        assert_eq!(color_at(&mysql, "`a``b`"), Some(palette.string));
+        // PG：反斜杠不转义，`\'` 处字符串应闭合
+        let postgres = highlight("SELECT 'a\\' AS x", DatabaseKind::Postgres);
+        assert_eq!(color_at(&postgres, "AS"), Some(palette.keyword));
+    }
 }

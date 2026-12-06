@@ -17,33 +17,103 @@ pub struct FoldCandidate {
 }
 
 /// 找到所有跨多行（区域含至少一个 '\n'）的 `(...)` 块。
-/// 沿用 find_matching_paren 的 quote/escape 跳过规则。
+///
+/// 扫描时会跳过注释、字符串与 PostgreSQL 美元引号：
+/// 注释里的括号不应参与配对，函数体里的括号也不该把折叠区截断。
 pub fn find_fold_candidates(sql: &str) -> Vec<FoldCandidate> {
+    find_fold_candidates_for(sql, None)
+}
+
+/// 带方言的折叠候选检测。`kind` 为 None 时按 MySQL 规则处理（兼容旧调用）。
+pub fn find_fold_candidates_for(sql: &str, kind: Option<core_domain::DatabaseKind>) -> Vec<FoldCandidate> {
+    use core_domain::DatabaseKind;
+
+    let kind = kind.unwrap_or(DatabaseKind::MySql);
     let mut stack: Vec<(usize, usize, usize)> = Vec::new(); // (open_paren_char_idx, open_col, open_paren_byte_idx)
     let mut out = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut escape = false;
-    let mut col = 0usize; // 当前行内已扫描的 char 数（开括号列以此计）
-    // byte_pos 记录当前 char 的起始 byte 位置，hide_start/hide_end 以 byte index 存储（供 &str 切片）
+    let mut quote: Option<(char, bool)> = None; // (引号, 反斜杠是否转义)
+    let mut escape_next = false;
+    let mut skip_next = false; // 成对引号 '' / "" / ``
+    let mut line_comment = false;
+    let mut block_depth = 0usize;
+    let mut block_star = false;
+    let mut dollar_until: Option<usize> = None; // 美元引号结束后的 byte 位置
+    let mut col = 0usize;
+
     for (i, (byte_pos, ch)) in sql.char_indices().enumerate() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
+        let rest = &sql[byte_pos..];
+        let mut structural = false;
+
+        let inside_dollar = dollar_until.is_some_and(|end| byte_pos < end);
+        if dollar_until.is_some_and(|end| byte_pos >= end) {
+            dollar_until = None;
+        }
+
+        if inside_dollar {
+            // 美元引号内部：不参与括号配对
+        } else if line_comment {
+            if ch == '\n' {
+                line_comment = false;
+            }
+        } else if block_depth > 0 {
+            if block_star && ch == '/' {
+                block_depth -= 1;
+                block_star = false;
+            } else if ch == '*' {
+                block_star = true;
+            } else if kind == DatabaseKind::Postgres && ch == '/' && rest.starts_with("/*") {
+                // PostgreSQL 支持嵌套块注释
+                block_depth += 1;
+                block_star = false;
+            } else {
+                block_star = false;
+            }
+        } else if let Some((quote_char, backslash)) = quote {
+            if skip_next {
+                skip_next = false;
+            } else if escape_next {
+                escape_next = false;
+            } else if backslash && ch == '\\' {
+                escape_next = true;
+            } else if ch == quote_char {
+                let after = &sql[byte_pos + ch.len_utf8()..];
+                if after.starts_with(quote_char) {
+                    // '' / "" / ``：成对转义，继续留在引号内
+                    skip_next = true;
+                } else {
+                    quote = None;
+                }
             }
         } else {
+            if kind == DatabaseKind::Postgres && ch == '$' {
+                if let Some(end) = crate::sql_text::dollar_quote_byte_end(sql, byte_pos) {
+                    dollar_until = Some(end);
+                } else {
+                    structural = true;
+                }
+            } else if is_line_comment_start(sql, byte_pos, kind) {
+                line_comment = true;
+            } else if rest.starts_with("/*") {
+                block_depth = 1;
+                block_star = false;
+            } else if ch == '\'' {
+                quote = Some(('\'', single_quote_backslash(sql, byte_pos, kind)));
+            } else if ch == '"' {
+                quote = Some(('"', matches!(kind, DatabaseKind::MySql | DatabaseKind::MongoDb)));
+            } else if ch == '`' {
+                quote = Some(('`', kind == DatabaseKind::MongoDb));
+            } else {
+                structural = true;
+            }
+        }
+
+        if structural {
             match ch {
-                '\'' | '"' | '`' => quote = Some(ch),
                 '(' => stack.push((i, col, byte_pos)),
                 ')' => {
                     if let Some((open_idx, open_col, open_byte)) = stack.pop() {
-                        // 开括号与闭括号之间是否跨行：检测开括号之后到闭括号之前是否有 '\n'
                         let crosses_lines = sql[open_byte..byte_pos].chars().any(|c| c == '\n');
                         if crosses_lines {
-                            // 隐藏区起始 = 开括号后第一个换行的下一个字符（byte 位置）
                             let nl_byte = sql[open_byte..byte_pos]
                                 .find('\n')
                                 .map(|p| open_byte + p);
@@ -61,7 +131,7 @@ pub fn find_fold_candidates(sql: &str) -> Vec<FoldCandidate> {
                 _ => {}
             }
         }
-        // 换行统一在此处理（字符串内部与外部一致），复位列计数
+
         if ch == '\n' {
             col = 0;
         } else {
@@ -69,6 +139,41 @@ pub fn find_fold_candidates(sql: &str) -> Vec<FoldCandidate> {
         }
     }
     out
+}
+
+fn is_line_comment_start(sql: &str, byte_pos: usize, kind: core_domain::DatabaseKind) -> bool {
+    use core_domain::DatabaseKind;
+    let rest = &sql[byte_pos..];
+    match kind {
+        DatabaseKind::MySql => {
+            rest.starts_with('#')
+                || (rest.starts_with("--")
+                    && (rest.len() == 2 || rest.as_bytes()[2].is_ascii_whitespace()))
+        }
+        DatabaseKind::Postgres | DatabaseKind::Sqlite => rest.starts_with("--"),
+        DatabaseKind::MongoDb => rest.starts_with("//"),
+    }
+}
+
+fn single_quote_backslash(
+    sql: &str,
+    quote_byte: usize,
+    kind: core_domain::DatabaseKind,
+) -> bool {
+    use core_domain::DatabaseKind;
+    match kind {
+        DatabaseKind::MySql | DatabaseKind::MongoDb => true,
+        DatabaseKind::Sqlite => false,
+        DatabaseKind::Postgres => {
+            // 只有 E'...' / e'...' 前缀才按反斜杠转义
+            let bytes = sql.as_bytes();
+            quote_byte >= 1
+                && matches!(bytes[quote_byte - 1], b'e' | b'E')
+                && (quote_byte < 2
+                    || !(bytes[quote_byte - 2].is_ascii_alphanumeric()
+                        || bytes[quote_byte - 2] == b'_'))
+        }
+    }
 }
 
 /// 折叠区域内容哈希：用于编辑导致行号漂移后判断折叠是否保留。
@@ -517,5 +622,31 @@ mod tests {
         let inside = d.segments[0].sql_start + 1;
         assert!(d.region_contains_sql_idx(inside));
         assert_eq!(d.sql_to_display(inside), d.segments[0].display_end);
+    }
+
+    #[test]
+    fn comments_do_not_create_folds() {
+        assert!(find_fold_candidates("-- (\nSELECT 1").is_empty());
+        assert!(find_fold_candidates("/* (\n) */\nSELECT 1").is_empty());
+        assert!(find_fold_candidates_for("-- (\nSELECT 1", Some(core_domain::DatabaseKind::Postgres)).is_empty());
+        // PG 嵌套块注释
+        assert!(find_fold_candidates_for(
+            "/* outer /* inner ( */ still ) */\nSELECT 1",
+            Some(core_domain::DatabaseKind::Postgres)
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn dollar_quotes_are_opaque_only_for_postgres() {
+        let sql = "SELECT $$\n(\n)\n$$;";
+        assert!(
+            find_fold_candidates_for(sql, Some(core_domain::DatabaseKind::Postgres)).is_empty(),
+            "PG 美元引号内的括号不参与折叠"
+        );
+        assert!(
+            !find_fold_candidates_for(sql, Some(core_domain::DatabaseKind::MySql)).is_empty(),
+            "MySQL 里 $$ 不是引号，括号照常折叠"
+        );
     }
 }

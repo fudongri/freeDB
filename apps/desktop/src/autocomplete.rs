@@ -4,15 +4,6 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use i18n::tr;
 use std::collections::{HashMap, VecDeque};
 
-/// Snap a byte index to the nearest preceding UTF-8 character boundary.
-fn floor_char_boundary(s: &str, index: usize) -> usize {
-    let mut bound = index.min(s.len());
-    while bound > 0 && !s.is_char_boundary(bound) {
-        bound -= 1;
-    }
-    bound
-}
-
 fn is_identifier_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -583,10 +574,10 @@ impl SqlContextParser {
     ];
 
     /// Determine the SQL context at the given cursor position.
-    /// `cursor_char_index` is the byte index (NOT char index) of the cursor in `sql`.
+    /// `cursor_char_index` is the **char** index of the cursor in `sql`（与 egui 的 CCursor 一致）。
     pub fn parse(sql: &str, cursor_char_index: usize) -> SqlContext {
         // Clamp cursor to valid range, then align to UTF-8 boundary
-        let cursor = floor_char_boundary(sql, cursor_char_index.min(sql.len()));
+        let cursor = char_to_byte_index(sql, cursor_char_index);
         if Self::in_string_or_comment(sql, cursor) {
             return SqlContext::Suppressed;
         }
@@ -823,7 +814,7 @@ impl SqlContextParser {
     /// 用整条语句而不是「光标前」的片段：在 SELECT 列表里输入时，
     /// FROM / JOIN 通常位于光标之后，仍需据此限定列候选。
     fn table_references_in_statement(sql: &str, cursor_char_index: usize) -> Vec<TableReference> {
-        let cursor = floor_char_boundary(sql, cursor_char_index.min(sql.len()));
+        let cursor = char_to_byte_index(sql, cursor_char_index);
         let start = sql[..cursor].rfind(';').map(|idx| idx + 1).unwrap_or(0);
         let end = sql[cursor..]
             .find(';')
@@ -865,7 +856,7 @@ impl SqlContextParser {
     }
 
     fn insert_target_table(sql: &str, cursor_char_index: usize) -> Option<String> {
-        let cursor = floor_char_boundary(sql, cursor_char_index.min(sql.len()));
+        let cursor = char_to_byte_index(sql, cursor_char_index);
         let tokens = Self::tokenize_forwards(&sql[..cursor]);
         for idx in 0..tokens.len() {
             if tokens[idx].eq_ignore_ascii_case("INTO") {
@@ -1020,7 +1011,7 @@ impl SqlContextParser {
     }
 
     fn alias_source_token(sql: &str, cursor_char_index: usize) -> Option<String> {
-        let cursor = floor_char_boundary(sql, cursor_char_index.min(sql.len()));
+        let cursor = char_to_byte_index(sql, cursor_char_index);
         let tokens = Self::tokenize_forwards(&sql[..cursor]);
         let as_index = tokens
             .iter()
@@ -1115,6 +1106,14 @@ pub(crate) const SQL_KEYWORDS: &[&str] = &[
     "GRANT", "REVOKE", "WITH", "RECURSIVE", "OVER", "PARTITION",
     "ROW", "ROWS", "RANGE", "UNBOUNDED", "PRECEDING", "FOLLOWING",
     "CURRENT", "INTERVAL", "CAST", "COALESCE", "NULLIF",
+    // PostgreSQL
+    "RETURNING", "CONFLICT", "LATERAL", "ILIKE", "SIMILAR", "MATERIALIZED",
+    "GENERATED", "IDENTITY", "FILTER", "WITHIN", "GROUPS", "TIES", "NULLS",
+    "DO", "VACUUM", "COPY", "TABLESAMPLE", "JSONB", "UUID", "SERIAL",
+    "BIGSERIAL", "EXCLUDED", "CONCURRENTLY",
+    // SQLite
+    "PRAGMA", "ATTACH", "DETACH", "WITHOUT", "ROWID", "STRICT", "UPSERT",
+    "ALWAYS", "VIRTUAL", "REINDEX",
 ];
 
 /// 关键字常用度排序：越靠前越常用，未列出的排在后面。
@@ -1579,7 +1578,8 @@ impl AutocompleteEngine {
     ) -> Vec<AutocompleteSuggestion> {
         // MongoDB 模式下优先检测 MongoDB 查询
         if db_kind == Some(DatabaseKind::MongoDb) {
-            let mongo_ctx = detect_mongo_context(sql, cursor_char_index);
+            // detect_mongo_context 使用 byte 下标
+            let mongo_ctx = detect_mongo_context(sql, char_to_byte_index(sql, cursor_char_index));
             if !matches!(mongo_ctx, MongoContext::NotMongo) {
                 let prefix = SqlContextParser::current_token_prefix(sql, cursor_char_index);
                 return Self::suggest_mongo(
@@ -1805,8 +1805,8 @@ impl AutocompleteEngine {
 
     /// 光标是否位于语句开头（当前正在输入的标识符之前只有空白与注释）。
     fn is_statement_start(sql: &str, cursor_char_index: usize) -> bool {
-        let cursor = floor_char_boundary(sql, cursor_char_index.min(sql.len()));
-        let prefix = SqlContextParser::current_token_prefix(sql, cursor);
+        let cursor = char_to_byte_index(sql, cursor_char_index);
+        let prefix = SqlContextParser::current_token_prefix(sql, cursor_char_index);
         let token_start = cursor.saturating_sub(prefix.len());
         let before_token = &sql[..token_start];
         let segment = before_token.rsplit(';').next().unwrap_or("");
@@ -2219,6 +2219,18 @@ const MYSQL_FUNCTION_SNIPPETS: &[(&str, &str, usize)] = &[
     ("JSON_EXTRACT", "JSON_EXTRACT(json_doc, '$.path')", 13),
 ];
 
+const SQLITE_FUNCTION_SNIPPETS: &[(&str, &str, usize)] = &[
+    ("IFNULL", "IFNULL(expr, fallback)", 7),
+    ("GROUP_CONCAT", "GROUP_CONCAT(column, ',')", 13),
+    ("STRFTIME", "STRFTIME('%Y-%m-%d', value)", 9),
+    ("DATETIME", "DATETIME(value, 'localtime')", 9),
+    ("JULIANDAY", "JULIANDAY(value)", 10),
+    ("JSON_EXTRACT", "JSON_EXTRACT(json, '$.path')", 13),
+    ("SUBSTR", "SUBSTR(value, start, length)", 7),
+    ("INSTR", "INSTR(haystack, needle)", 6),
+    ("PRINTF", "PRINTF('%s', value)", 7),
+];
+
 const POSTGRES_FUNCTION_SNIPPETS: &[(&str, &str, usize)] = &[
     ("DATE_TRUNC", "DATE_TRUNC('day', ts)", 12),
     ("TO_CHAR", "TO_CHAR(value, 'YYYY-MM-DD')", 8),
@@ -2229,6 +2241,7 @@ fn dialect_function_snippets_for(db_kind: Option<DatabaseKind>) -> &'static [(&'
     match db_kind {
         Some(DatabaseKind::MySql) => MYSQL_FUNCTION_SNIPPETS,
         Some(DatabaseKind::Postgres) => POSTGRES_FUNCTION_SNIPPETS,
+        Some(DatabaseKind::Sqlite) => SQLITE_FUNCTION_SNIPPETS,
         _ => &[],
     }
 }
@@ -3066,9 +3079,16 @@ mod tests {
     fn engine_prefix_filter_ranks_exact_first() {
         let cache = make_cache(&[("t", false, &["id", "idea", "aid"])]);
         let suggestions = AutocompleteEngine::suggest("SELECT id", 9, &cache, Some(TEST_CONN), None, None, None);
-        assert_eq!(suggestions.first().unwrap().label, "id");
-        assert_eq!(suggestions[1].label, "idea"); // starts-with id
-        assert_eq!(suggestions[2].label, "aid");  // contains id
+        // 关键字（如 IDENTITY）也会命中 "id"，这里只比较列候选之间的顺序：
+        // 精确 > 前缀匹配 > 包含匹配
+        let position = |label: &str| {
+            suggestions
+                .iter()
+                .position(|s| s.label == label)
+                .unwrap_or_else(|| panic!("缺少候选 {label}: {:?}", suggestions.iter().map(|s| &s.label).collect::<Vec<_>>()))
+        };
+        assert!(position("id") < position("idea"));
+        assert!(position("idea") < position("aid"));
     }
 
     #[test]
@@ -3746,6 +3766,23 @@ mod tests {
             columns.iter().any(|s| s.label == "id"),
             "候选: {:?}",
             columns.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn non_ascii_prefix_keeps_context() {
+        let sql = "SELECT * FROM 表 WHERE ";
+        let cursor = sql.chars().count();
+        assert!(
+            matches!(SqlContextParser::parse(sql, cursor), SqlContext::WhereClause),
+            "char 下标被当 byte 时，中文表名后 WHERE 的上下文会判错"
+        );
+
+        let sql = "SELECT 名称, ";
+        let cursor = sql.chars().count();
+        assert!(
+            matches!(SqlContextParser::parse(sql, cursor), SqlContext::SelectClause),
+            "中文列名后应保持 SELECT 列表上下文"
         );
     }
 }

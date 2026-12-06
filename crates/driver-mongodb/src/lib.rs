@@ -645,6 +645,28 @@ async fn execute_mongo_command(
 
     // db.<collection>.<method>(...)
     if let Some(parsed) = parse_db_command(&input) {
+        // 链式方法只对 find/findOne 生效；其它命令上静默忽略会悄悄改变查询语义。
+        // find 支持全部；findOne 只支持 project/maxTimeMS（limit/skip/sort 无意义）；
+        // 其它命令一律拒绝，而不是静默忽略。
+        let unsupported_chain = match parsed.method.as_str() {
+            "find" => false,
+            "findOne" => {
+                parsed.limit.is_some() || parsed.skip.is_some() || parsed.sort.is_some()
+            }
+            _ => {
+                parsed.limit.is_some()
+                    || parsed.skip.is_some()
+                    || parsed.sort.is_some()
+                    || parsed.projection.is_some()
+                    || parsed.max_time_ms.is_some()
+            }
+        };
+        if unsupported_chain {
+            return Err(AppError::Validation(
+                tr!("该命令不支持 .limit()/.skip()/.sort()/.project()/.maxTimeMS() 链式调用")
+                    .to_string(),
+            ));
+        }
         let db = client.database(db_name);
         let coll = db.collection::<Document>(&parsed.collection);
 
@@ -655,9 +677,11 @@ async fn execute_mongo_command(
                     let (filter, projection) = parse_find_args(&parsed.args)?;
                     let mut doc = doc! { "find": &parsed.collection, "filter": filter };
                     if let Some(proj) = projection { doc.insert("projection", proj); }
+                    if let Some(ref proj) = parsed.projection { doc.insert("projection", proj.clone()); }
                     if let Some(limit) = parsed.limit { doc.insert("limit", limit); }
                     if let Some(skip) = parsed.skip { doc.insert("skip", skip as i64); }
                     if let Some(ref sort) = parsed.sort { doc.insert("sort", sort.clone()); }
+                    if let Some(ms) = parsed.max_time_ms { doc.insert("maxTimeMS", ms as i64); }
                     doc
                 }
                 "aggregate" => {
@@ -678,10 +702,11 @@ async fn execute_mongo_command(
             "find" => {
                 let (filter, projection) = parse_find_args(&parsed.args)?;
                 let mut opts = mongodb::options::FindOptions::default();
-                opts.projection = projection;
+                opts.projection = parsed.projection.clone().or(projection);
                 opts.limit = parsed.limit;
                 opts.skip = parsed.skip;
-                opts.sort = parsed.sort;
+                opts.sort = parsed.sort.clone();
+                opts.max_time = parsed.max_time_ms.map(std::time::Duration::from_millis);
                 let t0 = std::time::Instant::now();
                 let mut cursor = coll
                     .find(filter)
@@ -701,7 +726,8 @@ async fn execute_mongo_command(
             "findOne" => {
                 let (filter, projection) = parse_find_args(&parsed.args)?;
                 let mut opts = mongodb::options::FindOneOptions::default();
-                opts.projection = projection;
+                opts.projection = parsed.projection.clone().or(projection);
+                opts.max_time = parsed.max_time_ms.map(std::time::Duration::from_millis);
                 let result = coll
                     .find_one(filter)
                     .with_options(opts)
@@ -1180,39 +1206,34 @@ struct DbCommand {
     limit: Option<i64>,
     skip: Option<u64>,
     sort: Option<Document>,
+    projection: Option<Document>,
+    max_time_ms: Option<u64>,
     explain: bool,
 }
 
 fn parse_db_command(input: &str) -> Option<DbCommand> {
     let trimmed = input.trim();
-    // 要求以 "db." 开头
-    if !trimmed.starts_with("db.") {
+    // 支持 db.users / db.getCollection('users') / db['users']
+    if !trimmed.starts_with("db.") && !trimmed.starts_with("db[") {
         return None;
     }
-    let rest = &trimmed[3..];
+    // "db" 之后保留 '.' 或 '['，交给 parse_collection_ref 区分三种写法
+    let rest = &trimmed[2..];
+    let (coll_name, after_collection) = parse_collection_ref(rest)?;
+    let after_dot = after_collection.strip_prefix('.')?.trim_start();
 
-    // 找到 collection 名（到第一个 '.' 或 '('）
-    let dot_pos = rest.find('.')?;
-    let coll_name = rest[..dot_pos].trim().to_string();
-    if coll_name.is_empty() {
-        return None;
-    }
-
-    let after_dot = rest[dot_pos + 1..].trim();
-
-    // 解析 method(...)
     let paren_start = after_dot.find('(')?;
     let method = after_dot[..paren_start].trim().to_string();
-
-    // 找到匹配的右括号
     let args_start = paren_start + 1;
     let args = find_balanced_parens(&after_dot[args_start..])?;
 
-    // 解析方法链 .limit(N) / .skip(N) / .sort({...}) / .explain()
+    // 解析方法链 .limit(N) / .skip(N) / .sort({...}) / .project({...}) / .maxTimeMS(N) / .explain()
     let mut remaining = &after_dot[args_start + args.len() + 1..];
     let mut limit = None;
     let mut skip = None;
     let mut sort = None;
+    let mut projection = None;
+    let mut max_time_ms = None;
     let mut explain = false;
     while remaining.starts_with('.') {
         remaining = &remaining[1..];
@@ -1221,16 +1242,21 @@ fn parse_db_command(input: &str) -> Option<DbCommand> {
         let chain_args_start = chain_paren + 1;
         let chain_args = find_balanced_parens(&remaining[chain_args_start..])?;
         match chain_method {
-            "limit" => limit = chain_args.trim().parse().ok(),
-            "skip" => skip = chain_args.trim().parse().ok(),
-            "sort" => {
-                sort = serde_json::from_str::<serde_json::Value>(chain_args.trim())
-                    .ok()
-                    .and_then(|v| mongodb::bson::to_bson(&v).ok())
-                    .and_then(|b| b.as_document().cloned());
+            // 参数非法时整体解析失败（调用方报错），不能静默忽略导致语义变化
+            "limit" => limit = Some(chain_args.trim().parse().ok()?),
+            "skip" => skip = Some(chain_args.trim().parse().ok()?),
+            "sort" => sort = Some(parse_jsonish_doc(chain_args.trim()).ok()?),
+            "project" | "projection" => {
+                projection = Some(parse_jsonish_doc(chain_args.trim()).ok()?);
+            }
+            "maxTimeMS" | "max_time_ms" => {
+                max_time_ms = Some(chain_args.trim().parse().ok()?);
             }
             "explain" => explain = true,
-            _ => {}
+            // shell 展示/终端辅助方法，不影响查询语义
+            "pretty" | "toArray" => {}
+            // 未知链式方法：不解析（调用方会报错），绝不静默忽略导致语义变化
+            _ => return None,
         }
         remaining = &remaining[chain_args_start + chain_args.len() + 1..];
     }
@@ -1242,12 +1268,74 @@ fn parse_db_command(input: &str) -> Option<DbCommand> {
         limit,
         skip,
         sort,
+        projection,
+        max_time_ms,
         explain,
     })
 }
 
-/// 找到匹配的右括号，返回括号内的内容（不含括号）
-/// 跳过引号内的字符，避免字符串中的括号干扰深度计算
+/// 解析集合引用，返回（集合名，剩余以 `.method(...)` 开头的部分）。
+fn parse_collection_ref(rest: &str) -> Option<(String, &str)> {
+    // db['users'] / db["users"]
+    if let Some(after) = rest.strip_prefix('[') {
+        let (name, used) = parse_quoted_collection_name(after)?;
+        let after_quote = after[used..].strip_prefix(']')?;
+        return Some((name, after_quote.trim_start()));
+    }
+    let body = rest.strip_prefix('.')?;
+    // db.getCollection('users')
+    const GET_COLLECTION: &str = "getCollection";
+    // get：集合名以中文开头时 [..13] 会切在字符中间 panic
+    if body
+        .get(..GET_COLLECTION.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(GET_COLLECTION))
+    {
+        let after_call = body[GET_COLLECTION.len()..].trim_start();
+        let open = after_call.strip_prefix('(')?;
+        let (name, used) = parse_quoted_collection_name(open)?;
+        let after_quote = open[used..].strip_prefix(')')?;
+        return Some((name, after_quote.trim_start()));
+    }
+    let dot = body.find('.')?;
+    let name = body[..dot].trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), &body[dot..]))
+}
+
+/// 解析 'name' / "name"，返回（名称，消耗的字节数）。
+fn parse_quoted_collection_name(input: &str) -> Option<(String, usize)> {
+    let mut chars = input.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let mut name = String::new();
+    let mut escaped = false;
+    let mut end = None;
+    for (index, ch) in chars {
+        if escaped {
+            name.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            c if c == quote => {
+                end = Some(index + c.len_utf8());
+                break;
+            }
+            c => name.push(c),
+        }
+    }
+    let end = end?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, end))
+}
+
 fn find_balanced_parens(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
     let len = bytes.len();
@@ -2143,5 +2231,75 @@ mod tests {
         assert_eq!(parse_use_target("use"), None);
         assert_eq!(parse_use_target("use   "), None);
         assert_eq!(parse_use_target("db.users.find({})"), None);
+    }
+
+    #[test]
+    fn parse_get_collection_and_bracket_forms() {
+        assert_eq!(
+            parse_db_command("db.getCollection('users').find({})").unwrap().collection,
+            "users"
+        );
+        assert_eq!(
+            parse_db_command("db[\"users\"].find({})").unwrap().collection,
+            "users"
+        );
+        assert!(
+            parse_db_command("db.getCollection(users).find({})").is_none(),
+            "集合名必须是带引号的字符串"
+        );
+    }
+
+    #[test]
+    fn parse_chain_methods_and_reject_unknown() {
+        let cmd = parse_db_command("db.users.find({}).project({name: 1}).limit(5)").unwrap();
+        assert!(cmd.projection.is_some(), "project 链式调用必须被解析");
+        assert_eq!(cmd.limit, Some(5));
+        assert_eq!(
+            parse_db_command("db.users.find({}).maxTimeMS(100)").unwrap().max_time_ms,
+            Some(100)
+        );
+        assert!(
+            parse_db_command("db.users.find({}).hint({a: 1})").is_none(),
+            "未知链式方法必须报错，不能静默忽略"
+        );
+        assert!(
+            parse_db_command("db.users.find({}).pretty()").is_some(),
+            "pretty 是纯展示方法，应允许"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_methods_are_rejected_for_non_find_commands() {
+        // 不依赖真实 MongoDB：参数校验在发起网络请求之前完成
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .expect("仅构造客户端");
+        let err = execute_mongo_command(&client, "test", "db.c.aggregate([]).limit(5)")
+            .await
+            .expect_err("aggregate 不支持 limit 链式调用");
+        assert!(matches!(err, AppError::Validation(_)), "实际: {err:?}");
+    }
+
+    #[test]
+    fn parse_multibyte_collection_name() {
+        // 回归：getCollection 前缀检查曾用 body[..13]；
+        // 集合名 5 个汉字（15 字节）时第 13 字节会落在字符中间直接 panic
+        assert_eq!(
+            parse_db_command("db.中文中文中.find({})").unwrap().collection,
+            "中文中文中"
+        );
+        assert_eq!(
+            parse_db_command("db.getCollection('中文集合').find({})").unwrap().collection,
+            "中文集合"
+        );
+    }
+
+    #[test]
+    fn invalid_chain_arguments_are_rejected() {
+        assert!(
+            parse_db_command("db.c.find({}).limit(abc)").is_none(),
+            "非法 limit 不能被静默忽略"
+        );
+        assert!(parse_db_command("db.c.find({}).sort(bad)").is_none());
     }
 }

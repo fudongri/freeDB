@@ -512,7 +512,7 @@ pub(super) fn render_structure_view(ui: &mut egui::Ui, tab: &mut TableTabState, 
                         .max_height(200.0)
                         .show(ui, |ui| {
                             ui.set_width(available_width - 24.0);
-                            let job = sql_highlight_job_with_word_wrap_from_ui(ui, &sql, available_width - 28.0);
+                            let job = sql_highlight_job_with_word_wrap_from_ui(ui, &sql, available_width - 28.0, Some(tab.database_kind));
                             ui.add(egui::Label::new(job));
                         });
                 });
@@ -1526,7 +1526,7 @@ pub(super) fn render_indexes_view(ui: &mut egui::Ui, tab: &mut TableTabState, co
                         .max_height(200.0)
                         .show(ui, |ui| {
                             ui.set_width(available_width - 24.0);
-                            let job = sql_highlight_job_with_word_wrap_from_ui(ui, &sql, available_width - 28.0);
+                            let job = sql_highlight_job_with_word_wrap_from_ui(ui, &sql, available_width - 28.0, Some(tab.database_kind));
                             ui.add(egui::Label::new(job));
                         });
                 }
@@ -1713,6 +1713,7 @@ pub(super) fn render_definition_sql_view(
     create_sql: &str,
     colors: &ui_theme::ThemeColors,
     fonts: &ui_theme::FontSizes,
+    database_kind: core_domain::DatabaseKind,
 ) -> Option<String> {
     let palette = mac_ui_palette_from_ui(ui);
     let editor = editor_palette_from_ui(ui);
@@ -1805,6 +1806,7 @@ pub(super) fn render_definition_sql_view(
                                             ui.visuals(),
                                             code_font_size,
                                             dv, lv,
+                                            Some(database_kind),
                                         );
                                         for section in &mut job.sections {
                                             section.format.line_height = Some(row_height);
@@ -1834,7 +1836,7 @@ pub(super) fn render_summary_ddl_panel(
             Some(DdlTarget::Table(node)) | Some(DdlTarget::Routine(node)) => node.name.clone(),
             None => String::new(),
         };
-        render_definition_sql_view(ui, &title, ddl_text, colors, fonts)
+        render_definition_sql_view(ui, &title, ddl_text, colors, fonts, tab.database_kind)
     } else if tab.ddl_loading {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);

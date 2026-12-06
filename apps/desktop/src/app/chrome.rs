@@ -196,7 +196,7 @@ pub(super) fn render_sidebar(&mut self, ui: &mut egui::Ui, pending_update_action
         ui.painter().rect_filled(nq_rect, title_btn_cr, nq_fill);
         ui.painter().text(nq_rect.center(), Align2::CENTER_CENTER, nq_label, nq_font, nq_style.text);
         if nq_resp.clicked() {
-            self.new_query_from_selected_node();
+            self.new_query_from_context();
         }
         // 仅活跃按钮
         cursor_x -= 10.0;
@@ -617,9 +617,18 @@ pub(super) fn render_sidebar(&mut self, ui: &mut egui::Ui, pending_update_action
                                     ui.close();
                                 }
                                 ui.separator();
-                                if menu_button_with_shortcut(ui, tr!("新建查询"), &format!("{}+D", MOD_KEY)) {
+                                if ui.button(tr!("新建查询")).clicked() {
                                     let conn_id = connection.id.clone();
-                                    self.create_query_tab(Some(conn_id), None, None);
+                                    // 同一连接下沿用激活标签页的数据库
+                                    let database = match self.active_tab_connection_context() {
+                                        Some((active_connection, database))
+                                            if active_connection == conn_id =>
+                                        {
+                                            database
+                                        }
+                                        _ => None,
+                                    };
+                                    self.create_query_tab(Some(conn_id), database, None);
                                     self.record_recent_tab();
                                     ui.close();
                                 }
@@ -1409,8 +1418,8 @@ pub(super) fn render_node(
                             ui.separator();
                         }
                         let (label, shortcut) = match node.node_type {
-                            ExplorerNodeType::Schema => (tr!("在 Schema 中新建查询"), format!("{}+D", MOD_KEY)),
-                            _ => (tr!("在库中新建查询"), format!("{}+D", MOD_KEY)),
+                            ExplorerNodeType::Schema => (tr!("在 Schema 中新建查询"), format!("{}+Shift+D", MOD_KEY)),
+                            _ => (tr!("在库中新建查询"), format!("{}+Shift+D", MOD_KEY)),
                         };
                         if menu_button_with_shortcut(ui, label, &shortcut) {
                             let db = node.database.clone();
@@ -1455,9 +1464,9 @@ pub(super) fn render_node(
                         }
                         ui.separator();
                         let (label, shortcut) = match node.node_type {
-                            ExplorerNodeType::View => (tr!("在视图上新建查询"), format!("{}+D", MOD_KEY)),
-                            _ if kind == DatabaseKind::MongoDb => (tr!("在集合上新建查询"), format!("{}+D", MOD_KEY)),
-                            _ => (tr!("在表上新建查询"), format!("{}+D", MOD_KEY)),
+                            ExplorerNodeType::View => (tr!("在视图上新建查询"), format!("{}+Shift+D", MOD_KEY)),
+                            _ if kind == DatabaseKind::MongoDb => (tr!("在集合上新建查询"), format!("{}+Shift+D", MOD_KEY)),
+                            _ => (tr!("在表上新建查询"), format!("{}+Shift+D", MOD_KEY)),
                         };
                         if menu_button_with_shortcut(ui, label, &shortcut) {
                             let db = node.database.clone();
@@ -1626,9 +1635,9 @@ pub(super) fn render_node(
                         }
                         ui.separator();
                         let (label, shortcut) = if is_proc {
-                            (tr!("在存储过程上新建查询"), format!("{}+D", MOD_KEY))
+                            (tr!("在存储过程上新建查询"), format!("{}+Shift+D", MOD_KEY))
                         } else {
-                            (tr!("在函数上新建查询"), format!("{}+D", MOD_KEY))
+                            (tr!("在函数上新建查询"), format!("{}+Shift+D", MOD_KEY))
                         };
                         if menu_button_with_shortcut(ui, label, &shortcut) {
                             let db = node.database.clone();
@@ -2315,7 +2324,7 @@ pub(super) fn render_tabs(&mut self, ui: &mut egui::Ui) {
                                 ui.vertical_centered(|ui| { ui.label(tr!("正在加载定义...")); });
                             } else if let Some(definition) = &tab.definition {
                                 if let Some(create_sql) = &definition.create_sql {
-                                    if let Some(sql) = render_definition_sql_view(ui, &tab.title, create_sql, &self.theme.colors, &self.theme.fonts) {
+                                    if let Some(sql) = render_definition_sql_view(ui, &tab.title, create_sql, &self.theme.colors, &self.theme.fonts, tab.database_kind) {
                                         routine_action = TabUiAction::OpenSqlInNewQuery {
                                             connection_id: tab.routine.connection_id.clone(),
                                             database: tab.routine.database.clone(),

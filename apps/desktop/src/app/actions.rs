@@ -173,7 +173,7 @@ pub(super) fn poll_menu_events(&mut self) {
                 self.editing_connection_id = None;
                 self.connection_form = ConnectionFormState::default();
             } else if event.id == "新建查询" {
-                self.new_query_from_selected_node();
+                self.new_query_from_context();
             } else if event.id == "导入配置" {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("FreeDB Config", &["dbx"])

@@ -502,6 +502,26 @@ pub(super) fn render_query_tab(
         let has_result_data = has_bottom_data && !tab.bottom_panel_closed;
         // 首次打开编辑器高度取默认值
         let editor_height = tab.editor_height.unwrap_or(200.0);
+        // 底部面板开合/高度变化后，重新把已保存查询树定位到当前条目，
+        // 避免选中的保存查询被挤出可视区；拖拽过程中不重复触发，松手后补一次。
+        let layout_signature = (
+            has_result,
+            tab.bottom_panel_collapsed,
+            tab.bottom_panel_closed,
+            editor_height.to_bits(),
+        );
+        let pointer_down = ui.input(|input| input.pointer.any_down());
+        if let Some(previous) = tab.saved_query_layout_snapshot {
+            if !pointer_down && previous != layout_signature {
+                tab.saved_query_layout_snapshot = Some(layout_signature);
+                if tab.saved_queries_panel_visible {
+                    request_saved_query_locate(tab);
+                }
+            }
+        } else if !pointer_down {
+            // 首帧只记录基线，不主动滚动
+            tab.saved_query_layout_snapshot = Some(layout_signature);
+        }
         let mut query_batch_dialog_open = pending_query_batch_save;
         let mut strip_builder = StripBuilder::new(ui)
             .size(Size::exact(90.0));
@@ -2023,7 +2043,7 @@ pub(super) fn render_create_table_preview_view(ui: &mut egui::Ui, tab: &mut Crea
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let available = ui.available_width();
-                        let job = sql_highlight_job_with_word_wrap_from_ui(ui, &sql, available - 4.0);
+                        let job = sql_highlight_job_with_word_wrap_from_ui(ui, &sql, available - 4.0, Some(tab.database_kind));
                         ui.add(egui::Label::new(job));
                     });
             });
@@ -3391,7 +3411,7 @@ pub(super) fn render_create_table_preview_view(ui: &mut egui::Ui, tab: &mut Crea
                                                             } else {
                                                                 tr!("在表上新建查询")
                                                             };
-                                                            if menu_button_with_shortcut(ui, query_label, &format!("{}+D", MOD_KEY)) {
+                                                            if menu_button_with_shortcut(ui, query_label, &format!("{}+Shift+D", MOD_KEY)) {
                                                                 let sql = if is_routine && row_type == "PROCEDURE" {
                                                                     format!("CALL {}();\n", row_name)
                                                                 } else if is_routine {
@@ -5104,6 +5124,7 @@ pub(super) fn render_create_table_preview_view(ui: &mut egui::Ui, tab: &mut Crea
                                                 create_sql,
                                                 colors,
                                                 fonts,
+                                                tab.database_kind,
                                             ) {
                                                 action = TabUiAction::OpenSqlInNewQuery {
                                                     connection_id: tab.table.connection_id.clone(),

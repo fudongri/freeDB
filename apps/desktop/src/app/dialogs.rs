@@ -1831,6 +1831,7 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         let shortcuts: Vec<(String, &str)> = vec![
                             (format!("{}+D", MOD_KEY), tr!("新建查询")),
+                            (format!("{}+Shift+D", MOD_KEY), tr!("在选中对象上新建查询")),
                             (format!("{}+Shift+H", MOD_KEY), tr!("查找+替换")),
                             (format!("{}+W", MOD_KEY), tr!("关闭标签页")),
                             (format!("{}+Shift+W", MOD_KEY), tr!("关闭所有标签页")),

@@ -7,6 +7,50 @@ use super::sql_build::*;
 use super::structure::*;
 use i18n::tr;
 
+/// 标签页绑定的连接/库上下文，用于新建查询时沿用。
+pub(super) fn tab_connection_context(tab: &WorkspaceTab) -> Option<(String, Option<String>)> {
+    // 空字符串按未指定处理，避免新查询带着空连接/空库名去连接
+    fn non_empty(database: Option<String>) -> Option<String> {
+        database.filter(|value| !value.is_empty())
+    }
+    fn context(
+        connection: String,
+        database: Option<String>,
+    ) -> Option<(String, Option<String>)> {
+        if connection.is_empty() {
+            return None;
+        }
+        Some((connection, non_empty(database)))
+    }
+    match tab {
+        WorkspaceTab::Query(tab) => context(
+            tab.connection_id.clone().unwrap_or_default(),
+            tab.database.clone(),
+        ),
+        WorkspaceTab::Table(tab) => context(
+            tab.table.connection_id.clone(),
+            tab.table.database.clone(),
+        ),
+        WorkspaceTab::CreateTable(tab) => context(
+            tab.connection_id.clone(),
+            Some(tab.database.clone()),
+        ),
+        WorkspaceTab::TableSummary(tab) => context(
+            tab.connection_id.clone(),
+            Some(tab.database.clone()),
+        ),
+        WorkspaceTab::SchemaSummary(tab) => context(
+            tab.connection_id.clone(),
+            Some(tab.database.clone()),
+        ),
+        WorkspaceTab::Routine(tab) => context(
+            tab.routine.connection_id.clone(),
+            tab.routine.database.clone(),
+        ),
+        WorkspaceTab::Dashboard | WorkspaceTab::SlowQuery(_) => None,
+    }
+}
+
 impl DesktopApp {
 pub(super) fn open_edit_connection_dialog(&mut self, profile: &ConnectionProfile) {
         self.is_connection_dialog_open = true;
@@ -338,7 +382,25 @@ pub(super) fn create_query_tab(
         self.scroll_tabs_to_end = true;
     }
 
-pub(super) fn new_query_from_selected_node(&mut self) {
+    /// 当前激活标签页的连接/库上下文。
+    pub(super) fn active_tab_connection_context(&self) -> Option<(String, Option<String>)> {
+        self.tabs.get(self.active_tab).and_then(tab_connection_context)
+    }
+
+    /// 新建查询：优先沿用激活标签页的连接/库，没有上下文时回退到侧栏选中节点。
+    pub(super) fn new_query_from_context(&mut self) {
+        // 新建查询优先沿用当前激活标签页的连接与数据库；
+        // 只有激活页没有上下文（Dashboard / 慢查询 / 未选连接的空白查询）时才回退到侧栏选中节点。
+        if let Some((connection_id, database)) = self.active_tab_connection_context() {
+            self.create_query_tab(Some(connection_id), database, None);
+            self.record_recent_tab();
+            return;
+        }
+        self.new_query_on_selected_node();
+    }
+
+    /// Cmd+Shift+D：固定在侧栏选中对象上新建查询，忽略激活标签页上下文。
+    pub(super) fn new_query_on_selected_node(&mut self) {
         if let Some(node) = self.selected_sidebar_node() {
             match node.node_type {
                 ExplorerNodeType::Database | ExplorerNodeType::Schema => {
@@ -367,8 +429,26 @@ pub(super) fn new_query_from_selected_node(&mut self) {
                     };
                     self.create_query_tab(Some(node.connection_id.clone()), db, Some(sql));
                 }
-                _ => {
-                    self.create_query_tab(self.selected_connection.clone(), None, None);
+                ExplorerNodeType::Procedure | ExplorerNodeType::Function => {
+                    // 与右键菜单一致：存储过程生成 CALL，函数生成 SELECT，并带 schema 前缀
+                    let schema_prefix = match &node.schema {
+                        Some(s) => format!("{s}."),
+                        None => String::new(),
+                    };
+                    let sql = if matches!(node.node_type, ExplorerNodeType::Procedure) {
+                        format!("CALL {schema_prefix}{}();\n", node.name)
+                    } else {
+                        format!("SELECT {schema_prefix}{}();\n", node.name)
+                    };
+                    self.create_query_tab(
+                        Some(node.connection_id.clone()),
+                        node.database.clone(),
+                        Some(sql),
+                    );
+                }
+                ExplorerNodeType::Connection => {
+                    // 折叠连接也会把连接节点设为选中项，此时 selected_connection 可能不是它
+                    self.create_query_tab(Some(node.connection_id.clone()), None, None);
                 }
             }
         } else {
