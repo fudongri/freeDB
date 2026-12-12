@@ -2350,13 +2350,25 @@ pub(super) fn format_create_table_ddl(sql: &str) -> Option<String> {
 
     let open_index = find_top_level_char(trimmed, '(')?;
     let close_index = find_matching_paren(trimmed, open_index)?;
-    let header = trimmed[..open_index].trim();
+    let header = uppercase_ddl_keywords(
+        trimmed[..open_index].trim(),
+        &["create", "temporary", "table", "or", "replace", "if", "not", "exists"],
+    );
     let body = trimmed[open_index + 1..close_index].trim();
     let suffix = trimmed[close_index + 1..].trim();
 
     let items = split_top_level_csv(body)
         .into_iter()
-        .map(|item| normalize_ddl_item(&item))
+        .map(|item| {
+            uppercase_ddl_keywords(
+                &normalize_ddl_item(&item),
+                &[
+                    "primary", "key", "unique", "index", "constraint", "foreign", "references",
+                    "check", "not", "null", "default", "auto_increment", "comment", "on",
+                    "update", "delete", "cascade", "restrict", "set", "fulltext", "spatial",
+                ],
+            )
+        })
         .filter(|item| !item.is_empty())
         .collect::<Vec<_>>();
     if items.is_empty() {
@@ -2367,7 +2379,13 @@ pub(super) fn format_create_table_ddl(sql: &str) -> Option<String> {
     lines.push(format!("{header} ("));
     lines.extend(format_ddl_items(&items));
     if !suffix.is_empty() {
-        let formatted_suffix = format_suffix_clause(suffix);
+        let formatted_suffix = uppercase_ddl_keywords(
+            &format_suffix_clause(suffix),
+            &[
+                "engine", "charset", "character", "collate", "comment", "auto_increment",
+                "row_format", "default", "set", "partition", "by",
+            ],
+        );
         if formatted_suffix.contains('\n') {
             lines.push(")".to_string());
             lines.push(formatted_suffix);
@@ -2377,7 +2395,56 @@ pub(super) fn format_create_table_ddl(sql: &str) -> Option<String> {
     } else {
         lines.push(")".to_string());
     }
-    Some(lines.join("\n"))
+    let mut output = lines.join("\n");
+    // format_suffix_clause 会吞掉结尾分号，这里补回，避免美化后多条语句粘连
+    if trimmed.ends_with(';') && !output.trim_end().ends_with(';') {
+        output.push(';');
+    }
+    Some(output)
+}
+
+/// 在引号外把匹配的 DDL 关键字转大写；字符串/标识符内容保持不变。
+fn uppercase_ddl_keywords(text: &str, keywords: &[&str]) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(active) = quote {
+            output.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    output.push(next);
+                }
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => {
+                quote = Some(ch);
+                output.push(ch);
+            }
+            _ if ch.is_ascii_alphabetic() || ch == '_' => {
+                let mut word = String::from(ch);
+                while let Some(&next) = chars.peek() {
+                    if next.is_ascii_alphanumeric() || next == '_' {
+                        word.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(&word)) {
+                    output.push_str(&word.to_ascii_uppercase());
+                } else {
+                    output.push_str(&word);
+                }
+            }
+            _ => output.push(ch),
+        }
+    }
+    output
 }
 
 pub(super) fn format_create_routine_sql(sql: &str) -> Option<String> {

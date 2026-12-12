@@ -1762,3 +1762,88 @@ EXECUTE stmt5;"#;
         ];
         assert!(super::prepared_statement_sql("execute s", &statements).is_none());
     }
+
+    #[test]
+    fn format_sql_puts_major_clauses_at_left() {
+        let out = super::simple_format_sql("select * from t where x=1 and y=2 order by x");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "SELECT *");
+        assert_eq!(lines[1], "FROM t");
+        assert_eq!(lines[2], "WHERE x=1");
+        assert_eq!(lines[3], "  AND y=2");
+        assert_eq!(lines[4], "ORDER BY x");
+    }
+
+    #[test]
+    fn format_sql_keeps_subquery_inline() {
+        let out = super::simple_format_sql(
+            "select * from t where id in (select id from u) and x=1",
+        );
+        assert!(out.contains("WHERE id in (select id from u)"), "{out}");
+        assert!(!out.contains("\n\nSELECT id"), "子查询不应被当成顶层语句: {out}");
+    }
+
+    #[test]
+    fn format_sql_preserves_comments() {
+        let trailing =
+            super::simple_format_sql("select id, name -- 主键\nfrom t\nwhere x=1;");
+        assert!(trailing.contains("-- 主键"), "{trailing}");
+
+        let standalone = super::simple_format_sql("select a\n-- standalone\nfrom t");
+        assert!(
+            standalone.lines().any(|line| line.trim() == "-- standalone"),
+            "{standalone}"
+        );
+    }
+
+    #[test]
+    fn format_sql_preserves_block_comment_newlines() {
+        let out = super::simple_format_sql("select a /* line1\nline2 */ from t");
+        assert!(out.contains("line1\nline2"), "{out}");
+    }
+
+    #[test]
+    fn format_sql_puts_set_at_top_level_without_blank_lines() {
+        let out = super::simple_format_sql("set @a=1; select 1;");
+        assert!(out.starts_with("SET @a=1;"), "{out}");
+        assert!(out.contains("\nSELECT 1;"), "{out}");
+        assert!(!out.contains("\n\n"), "不应自动加空行: {out}");
+    }
+
+    #[test]
+    fn format_sql_keeps_prepare_statement_together() {
+        let out = super::simple_format_sql(
+            "prepare stmt1 from @sql1;\nprepare stmt2 from @sql2;\nexecute stmt1;\nexecute stmt2;",
+        );
+        assert!(out.contains("PREPARE stmt1 from @sql1;"), "{out}");
+        assert!(out.contains("PREPARE stmt2 from @sql2;"), "{out}");
+        assert!(out.contains("\nEXECUTE stmt1;"), "{out}");
+        assert!(!out.contains("\n\n"), "{out}");
+    }
+
+    #[test]
+    fn format_create_table_keeps_semicolon_and_uppercases_keywords() {
+        let out = super::simple_format_sql(
+            "create table t (id bigint primary key, name varchar(32) not null) engine=innodb comment='x';",
+        );
+        assert!(out.starts_with("CREATE TABLE t ("), "{out}");
+        assert!(out.contains("PRIMARY KEY"), "{out}");
+        assert!(out.contains("NOT NULL"), "{out}");
+        assert!(out.trim_end().ends_with(';'), "结尾分号不能丢: {out}");
+        assert!(out.contains("ENGINE=innodb"), "{out}");
+    }
+
+    #[test]
+    fn format_sql_preserves_existing_blank_lines() {
+        let statements = super::simple_format_sql("select 1;\n\nselect 2;");
+        assert!(statements.contains("\n\nSELECT 2;"), "{statements}");
+
+        let prepare = super::simple_format_sql("prepare s from @q;\n\nexecute s;");
+        assert!(prepare.contains(";\n\nEXECUTE s;"), "{prepare}");
+    }
+
+    #[test]
+    fn format_sql_preserves_multiple_blank_lines() {
+        let out = super::simple_format_sql("select 1;\n\n\nselect 2;");
+        assert!(out.contains("SELECT 1;\n\n\nSELECT 2;"), "{out}");
+    }
