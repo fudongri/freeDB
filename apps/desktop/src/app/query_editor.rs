@@ -2116,6 +2116,138 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
         "UNION", "UNION ALL", "INTERSECT", "EXCEPT",
     ];
 
+    /// 判断 `(` 后是否紧跟着 SELECT/WITH；是则返回配对 `)` 的位置。
+    fn find_subquery_end(chars: &[char], open: usize) -> Option<usize> {
+        let mut probe = open + 1;
+        while probe < chars.len() && chars[probe].is_whitespace() {
+            probe += 1;
+        }
+        let mut word = String::new();
+        let mut cursor = probe;
+        while cursor < chars.len()
+            && (chars[cursor].is_ascii_alphabetic() || chars[cursor] == '_')
+        {
+            word.push(chars[cursor]);
+            cursor += 1;
+        }
+        if !(word.eq_ignore_ascii_case("select") || word.eq_ignore_ascii_case("with")) {
+            return None;
+        }
+        let mut depth = 1i32;
+        let mut i = open + 1;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut in_backtick = false;
+        let mut line_comment = false;
+        let mut block_comment = false;
+        while i < chars.len() {
+            let ch = chars[i];
+            let next = chars.get(i + 1).copied();
+            if line_comment {
+                if ch == '\n' {
+                    line_comment = false;
+                }
+                i += 1;
+                continue;
+            }
+            if block_comment {
+                if ch == '*' && next == Some('/') {
+                    block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_sq {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == '\'' {
+                    in_sq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_dq {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    in_dq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_backtick {
+                if ch == '`' {
+                    in_backtick = false;
+                }
+                i += 1;
+                continue;
+            }
+            match ch {
+                '\'' => in_sq = true,
+                '"' => in_dq = true,
+                '`' => in_backtick = true,
+                '-' if next == Some('-') => line_comment = true,
+                '/' if next == Some('*') => block_comment = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// 递归格式化子查询，返回带括号的块；内部行用 \u{1} 标记，渲染时保留相对缩进。
+    fn format_subquery_block(sql: &str) -> String {
+        let formatted = simple_format_sql(sql.trim());
+        let mut block = String::from("(");
+        for line in formatted.lines() {
+            block.push('\n');
+            block.push('\u{1}');
+            let content = line.strip_prefix('\u{1}').unwrap_or(line);
+            if !content.is_empty() {
+                block.push_str("  ");
+                block.push_str(content);
+            }
+        }
+        block.push('\n');
+        block.push('\u{1}');
+        block.push(')');
+        block
+    }
+
+    /// 输出一段可能包含子查询块的内容；块内行保留自己的相对缩进。
+    fn push_rendered_line(lines: &mut Vec<String>, text: &str, base_indent: usize) {
+        let prefix = " ".repeat(base_indent);
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix('\u{1}') {
+                if rest.trim().is_empty() {
+                    lines.push(String::new());
+                } else {
+                    lines.push(format!("{prefix}{}", rest.trim_end()));
+                }
+            } else {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    lines.push(String::new());
+                } else {
+                    lines.push(format!("{prefix}{trimmed}"));
+                }
+            }
+        }
+    }
+
     // 第一步：分词（注释单独成 token，保留原始文本；记录是否位于行首）
     #[derive(Debug, Clone)]
     enum Token {
@@ -2128,6 +2260,7 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
         LineComment(String, bool),
         BlockComment(String, bool),
         BlankLine(usize),
+        Subquery(String),
     }
 
     let mut tokens: Vec<Token> = Vec::new();
@@ -2182,9 +2315,16 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
             at_line_start = false;
             i += 1;
         } else if ch == '(' {
-            tokens.push(Token::OpenParen);
-            at_line_start = false;
-            i += 1;
+            if let Some(close) = find_subquery_end(&chars, i) {
+                let inner: String = chars[i + 1..close].iter().collect();
+                tokens.push(Token::Subquery(format_subquery_block(&inner)));
+                i = close + 1;
+                at_line_start = false;
+            } else {
+                tokens.push(Token::OpenParen);
+                at_line_start = false;
+                i += 1;
+            }
         } else if ch == ')' {
             tokens.push(Token::CloseParen);
             at_line_start = false;
@@ -2237,6 +2377,120 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
             tokens.push(Token::Word(s));
             at_line_start = false;
         }
+    }
+
+    /// 找到与 `open` 配对的右括号。
+    fn find_matching_close(tokens: &[Token], open: usize) -> Option<usize> {
+        let mut depth = 1i32;
+        let mut index = open + 1;
+        while index < tokens.len() {
+            match &tokens[index] {
+                Token::OpenParen => depth += 1,
+                Token::CloseParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// 把括号内 token 重新拼成 SQL 文本（用于 IN 列表）。
+    fn tokens_to_sql_text(tokens: &[Token]) -> String {
+        let mut output = String::new();
+        for token in tokens {
+            match token {
+                Token::Word(word) => {
+                    if !output.is_empty()
+                        && !output.ends_with(' ')
+                        && !output.ends_with('(')
+                        && !output.ends_with(',')
+                    {
+                        output.push(' ');
+                    }
+                    output.push_str(word);
+                }
+                Token::Whitespace => {
+                    if !output.is_empty() && !output.ends_with(' ') {
+                        output.push(' ');
+                    }
+                }
+                Token::Comma => output.push(','),
+                Token::OpenParen => output.push('('),
+                Token::CloseParen => output.push(')'),
+                Token::Semicolon => output.push(';'),
+                Token::LineComment(text, _) => {
+                    output.push_str(text);
+                    output.push('\n');
+                }
+                Token::BlockComment(text, _) => output.push_str(text),
+                Token::BlankLine(_) => {}
+                Token::Subquery(block) => output.push_str(block),
+            }
+        }
+        output.trim().to_string()
+    }
+
+    /// 按顶层 OR/AND 拆分布尔条件；BETWEEN ... AND ... 里的 AND 不拆。
+    fn split_boolean_terms(tokens: &[Token]) -> Vec<String> {
+        let mut terms: Vec<String> = Vec::new();
+        let mut current_start = 0usize;
+        let mut depth = 0i32;
+        let mut pending_operator: Option<String> = None;
+        let mut index = 0usize;
+        let mut between_pending = false;
+        while index < tokens.len() {
+            match &tokens[index] {
+                Token::OpenParen => depth += 1,
+                Token::CloseParen => depth = depth.saturating_sub(1),
+                Token::Word(word) if depth == 0 => {
+                    let upper = word.to_ascii_uppercase();
+                    if upper == "BETWEEN" {
+                        between_pending = true;
+                    } else if upper == "AND" && between_pending {
+                        between_pending = false;
+                    } else if upper == "AND" || upper == "OR" {
+                        let term = tokens_to_sql_text(&tokens[current_start..index]);
+                        if !term.is_empty() {
+                            let operator = pending_operator.take().unwrap_or_default();
+                            terms.push(if operator.is_empty() {
+                                term
+                            } else {
+                                format!("{operator} {term}")
+                            });
+                        }
+                        pending_operator = Some(upper);
+                        current_start = index + 1;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        let term = tokens_to_sql_text(&tokens[current_start..]);
+        if !term.is_empty() {
+            let operator = pending_operator.unwrap_or_default();
+            terms.push(if operator.is_empty() {
+                term
+            } else {
+                format!("{operator} {term}")
+            });
+        }
+        terms
+    }
+
+    /// 当前段最后一个词是否是 IN（`IN (` / `NOT IN (`）。
+    fn content_ends_with_in(content: &[String]) -> bool {
+        content
+            .iter()
+            .rev()
+            .map(|item| item.trim())
+            .find(|item| !item.is_empty())
+            .is_some_and(|word| word.eq_ignore_ascii_case("in"))
     }
 
     // 第二步：识别关键词位置
@@ -2297,6 +2551,87 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
         }
         if i >= tokens.len() {
             break;
+        }
+
+        // 顶层长布尔条件 `( ... OR ... )`：按 OR/AND 拆行，括号保持块状
+        if depth == 0
+            && matches!(tokens[i], Token::OpenParen)
+            && !content_ends_with_in(&current_segment.content)
+            && {
+                let last_word = current_segment
+                    .content
+                    .iter()
+                    .rev()
+                    .map(|item| item.trim())
+                    .find(|item| !item.is_empty());
+                last_word.is_none()
+                    || last_word.is_some_and(|word| word.eq_ignore_ascii_case("not"))
+            }
+            && let Some(close) = find_matching_close(&tokens, i)
+        {
+            let inner_text = tokens_to_sql_text(&tokens[i + 1..close]);
+            let terms = split_boolean_terms(&tokens[i + 1..close]);
+            if terms.len() > 1 && inner_text.chars().count() > 60 {
+                let mut block = String::from("(");
+                for term in &terms {
+                    block.push('\n');
+                    block.push('\u{1}');
+                    block.push_str("  ");
+                    block.push_str(&term.replace('\n', "\n\u{1}  "));
+                }
+                block.push('\n');
+                block.push('\u{1}');
+                block.push(')');
+                if current_segment
+                    .content
+                    .last()
+                    .is_some_and(|last| last != " " && !last.ends_with('('))
+                {
+                    current_segment.content.push(" ".to_string());
+                }
+                current_segment.content.push(block);
+                i = close + 1;
+                continue;
+            }
+        }
+
+        // IN (...) 长列表：按逗号拆行；短列表保持内联
+        if depth == 0
+            && matches!(tokens[i], Token::OpenParen)
+            && content_ends_with_in(&current_segment.content)
+            && let Some(close) = find_matching_close(&tokens, i)
+        {
+            let inner = tokens_to_sql_text(&tokens[i + 1..close]);
+            let values = split_top_level_commas(&inner);
+            if values.len() > 1 && inner.chars().count() > 50 {
+                let mut block = String::from("(");
+                for (index, value) in values.iter().enumerate() {
+                    block.push('\n');
+                    block.push('\u{1}');
+                    block.push_str("  ");
+                    block.push_str(value);
+                    if index + 1 < values.len() {
+                        block.push(',');
+                    }
+                }
+                block.push('\n');
+                block.push('\u{1}');
+                block.push(')');
+                if current_segment
+                    .content
+                    .last()
+                    .is_some_and(|last| last != " " && !last.ends_with('('))
+                {
+                    current_segment.content.push(" ".to_string());
+                }
+                current_segment.content.push(block);
+            } else {
+                current_segment.content.push(" (".to_string());
+                current_segment.content.push(values.join(", "));
+                current_segment.content.push(")".to_string());
+            }
+            i = close + 1;
+            continue;
         }
 
         // 检查关键词（括号内不切段，子查询保持在同一段里）
@@ -2389,13 +2724,23 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
                     i += 1;
                 }
                 Token::LineComment(text, standalone) if *standalone => {
-                    if pending_blank_lines > 0 && current_segment.content.is_empty() {
-                        current_segment.blank_before = pending_blank_lines;
+                    // 原文的空行：段首交给渲染阶段，段中直接补进内容
+                    if pending_blank_lines > 0 {
+                        if current_segment.content.is_empty() {
+                            current_segment.blank_before = pending_blank_lines;
+                        } else {
+                            for _ in 0..pending_blank_lines {
+                                current_segment.content.push("\n".to_string());
+                            }
+                        }
                         pending_blank_lines = 0;
                     }
-                    // 原地保留注释，不切断当前子句，避免后续内容丢失缩进上下文
+                    // 连续注释之间只保留一个换行，避免凭空多出空行
                     if !current_segment.content.is_empty()
-                        && current_segment.content.last().is_some_and(|last| last != " ")
+                        && current_segment
+                            .content
+                            .last()
+                            .is_some_and(|last| last != " " && !last.ends_with('\n'))
                     {
                         current_segment.content.push("\n".to_string());
                     }
@@ -2410,15 +2755,26 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
                         current_segment.content.push(" ".to_string());
                     }
                     current_segment.content.push(text.clone());
+                    // 行注释吃掉本行剩余内容，后续 token 必须换行
+                    current_segment.content.push("\n".to_string());
                     i += 1;
                 }
                 Token::BlockComment(text, standalone) if *standalone => {
-                    if pending_blank_lines > 0 && current_segment.content.is_empty() {
-                        current_segment.blank_before = pending_blank_lines;
+                    if pending_blank_lines > 0 {
+                        if current_segment.content.is_empty() {
+                            current_segment.blank_before = pending_blank_lines;
+                        } else {
+                            for _ in 0..pending_blank_lines {
+                                current_segment.content.push("\n".to_string());
+                            }
+                        }
                         pending_blank_lines = 0;
                     }
                     if !current_segment.content.is_empty()
-                        && current_segment.content.last().is_some_and(|last| last != " ")
+                        && current_segment
+                            .content
+                            .last()
+                            .is_some_and(|last| last != " " && !last.ends_with('\n'))
                     {
                         current_segment.content.push("\n".to_string());
                     }
@@ -2433,6 +2789,15 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
                         current_segment.content.push(" ".to_string());
                     }
                     current_segment.content.push(text.clone());
+                    i += 1;
+                }
+                Token::Subquery(block) => {
+                    if current_segment.content.last().is_some_and(|last| {
+                        last != " " && !last.ends_with('(') && !last.ends_with(',')
+                    }) {
+                        current_segment.content.push(" ".to_string());
+                    }
+                    current_segment.content.push(block.clone());
                     i += 1;
                 }
                 Token::Semicolon => {
@@ -2468,6 +2833,146 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
         segments.push(current_segment);
     }
 
+    /// 按顶层逗号拆分（忽略括号、字符串与注释内的逗号）。
+    fn split_top_level_commas(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut i = 0usize;
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        let mut line_comment = false;
+        let mut block_comment = false;
+        while i < chars.len() {
+            let ch = chars[i];
+            let next = chars.get(i + 1).copied();
+            if line_comment {
+                current.push(ch);
+                if ch == '\n' {
+                    line_comment = false;
+                }
+                i += 1;
+                continue;
+            }
+            if block_comment {
+                current.push(ch);
+                if ch == '*' && next == Some('/') {
+                    current.push('/');
+                    i += 2;
+                    block_comment = false;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(active) = quote {
+                current.push(ch);
+                if ch == '\\' {
+                    if let Some(escaped) = next {
+                        current.push(escaped);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == active {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match ch {
+                '\'' | '"' | '`' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                    i += 1;
+                }
+                '-' if next == Some('-') => {
+                    line_comment = true;
+                    current.push('-');
+                    current.push('-');
+                    i += 2;
+                }
+                '/' if next == Some('*') => {
+                    block_comment = true;
+                    current.push('/');
+                    current.push('*');
+                    i += 2;
+                }
+                '(' => {
+                    depth += 1;
+                    current.push(ch);
+                    i += 1;
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    current.push(ch);
+                    i += 1;
+                }
+                ',' if depth == 0 => {
+                    let part = current.trim().to_string();
+                    if !part.is_empty() {
+                        parts.push(part);
+                    }
+                    current.clear();
+                    i += 1;
+                }
+                _ => {
+                    current.push(ch);
+                    i += 1;
+                }
+            }
+        }
+        let tail = current.trim().to_string();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+        parts
+    }
+
+    /// 找到行内 `--` 注释起点（忽略引号内的 `--`）。
+    fn line_comment_start(line: &str) -> Option<usize> {
+        let chars: Vec<char> = line.chars().collect();
+        let mut quote: Option<char> = None;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(active) = quote {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == active {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match ch {
+                '\'' | '"' | '`' => quote = Some(ch),
+                '-' if chars.get(i + 1) == Some(&'-') => return Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// 列尾补逗号；若最后一行是行注释，则插在注释前，避免注释吞掉逗号。
+    fn column_with_comma(column: &str) -> String {
+        let trimmed = column.trim_end();
+        if let Some(last_line) = trimmed.rsplit('\n').next()
+            && let Some(position) = line_comment_start(last_line)
+        {
+            let offset = trimmed.len() - last_line.len() + position;
+            let mut output = trimmed.to_string();
+            output.insert(offset, ',');
+            return output;
+        }
+        format!("{trimmed},")
+    }
+
     // 第四步：生成格式化文本
     let mut lines: Vec<String> = Vec::new();
 
@@ -2482,6 +2987,31 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
             }
         }
         if let Some(kw) = &seg.keyword {
+            // SELECT 字段列表：多列时按顶层逗号拆行，避免压成一长条
+            if kw == "SELECT" && !content_str.is_empty() {
+                let (head, body) = if content_str
+                    .get(..9)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("distinct "))
+                {
+                    ("SELECT DISTINCT", content_str[9..].trim_start())
+                } else {
+                    ("SELECT", content_str.as_str())
+                };
+                let columns = split_top_level_commas(body);
+                if columns.len() > 1 {
+                    lines.push(head.to_string());
+                    let last = columns.len() - 1;
+                    for (index, column) in columns.iter().enumerate() {
+                        let text = if index == last {
+                            column.clone()
+                        } else {
+                            column_with_comma(column)
+                        };
+                        push_rendered_line(&mut lines, &text, 2);
+                    }
+                    continue;
+                }
+            }
             // 主子句顶格，续行（AND/OR/ON/JOIN/UNION 等）缩进 2 格
             let flush_left = major_keywords.iter().any(|item| item == kw)
                 || matches!(kw.as_str(), "UNION" | "UNION ALL" | "INTERSECT" | "EXCEPT");
@@ -2490,13 +3020,9 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
             } else {
                 format!("{} {}", kw, content_str).trim_end().to_string()
             };
-            if flush_left {
-                lines.push(line);
-            } else {
-                lines.push(format!("  {line}"));
-            }
+            push_rendered_line(&mut lines, &line, if flush_left { 0 } else { 2 });
         } else {
-            lines.push(content_str);
+            push_rendered_line(&mut lines, &content_str, 0);
         }
     }
 
@@ -2608,10 +3134,8 @@ pub(super) fn format_mongo_command(cmd: &str) -> String {
                     Ok(val) => {
                         let pretty = serde_json::to_string_pretty(&val).unwrap_or(json.clone());
                         if pretty.len() > 60 || pretty.contains('\n') {
-                            let indented = pretty.lines().enumerate().map(|(i, line)| {
-                                if i == 0 { line.to_string() } else { format!("  {}", line) }
-                            }).collect::<Vec<_>>().join("\n");
-                            formatted_methods.push(format!("{}({})", name, indented));
+                            // serde 已经按 2 空格缩进；此处不再叠加，闭合括号与调用行对齐
+                            formatted_methods.push(format!("{}({})", name, pretty));
                         } else {
                             formatted_methods.push(format!("{}({})", name, pretty));
                         }
@@ -2635,7 +3159,9 @@ pub(super) fn format_mongo_command(cmd: &str) -> String {
         for m in formatted_methods.iter().skip(1) {
             let m_has_nl = m.contains('\n');
             if has_newline || m_has_nl {
-                result.push_str(&format!("\n  .{}", m));
+                // 链式方法整体缩进 2 格，方法参数内部的后续行同步缩进
+                let indented = m.replace('\n', "\n  ");
+                result.push_str(&format!("\n  .{}", indented));
             } else {
                 result.push_str(&format!(".{}", m));
             }
@@ -2749,7 +3275,127 @@ pub(super) fn format_mongo_command(cmd: &str) -> String {
         None
     }
 
-    format_mongo_impl(cmd)
+    fn split_mongo_statements(text: &str) -> Vec<(String, bool, usize)> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut statements = Vec::new();
+        let mut i = 0usize;
+        let mut start = 0usize;
+        let mut depth = 0i32;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+        let mut newlines_before = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            let next = chars.get(i + 1).copied();
+            if in_line_comment {
+                if ch == '\n' {
+                    in_line_comment = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_block_comment {
+                if ch == '*' && next == Some('/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_sq {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == '\'' {
+                    in_sq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_dq {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    in_dq = false;
+                }
+                i += 1;
+                continue;
+            }
+            match ch {
+                '\'' => {
+                    in_sq = true;
+                    i += 1;
+                }
+                '"' => {
+                    in_dq = true;
+                    i += 1;
+                }
+                '/' if next == Some('/') => {
+                    in_line_comment = true;
+                    i += 2;
+                }
+                '/' if next == Some('*') => {
+                    in_block_comment = true;
+                    i += 2;
+                }
+                '(' | '{' | '[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                ')' | '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                ';' if depth == 0 => {
+                    let statement = chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
+                    if !statement.is_empty() {
+                        statements.push((statement, true, newlines_before));
+                    }
+                    i += 1;
+                    let mut count = 0usize;
+                    while i < chars.len() && chars[i].is_whitespace() {
+                        if chars[i] == '\n' {
+                            count += 1;
+                        }
+                        i += 1;
+                    }
+                    newlines_before = count;
+                    start = i;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        let tail = chars[start..].iter().collect::<String>().trim().to_string();
+        if !tail.is_empty() {
+            statements.push((tail, false, newlines_before));
+        }
+        statements
+    }
+
+    let statements = split_mongo_statements(cmd);
+    let mut output = String::new();
+    for (index, (statement, semicolon, newlines_before)) in statements.into_iter().enumerate() {
+        if index > 0 {
+            output.push_str(&"\n".repeat(newlines_before.max(1)));
+        }
+        output.push_str(format_mongo_impl(&statement).trim_end());
+        if semicolon {
+            output.push(';');
+        }
+    }
+    output
 }
 
 pub(super) fn toggle_sql_line_comment(

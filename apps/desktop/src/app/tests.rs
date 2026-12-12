@@ -1775,12 +1775,15 @@ EXECUTE stmt5;"#;
     }
 
     #[test]
-    fn format_sql_keeps_subquery_inline() {
+    fn format_sql_indents_subquery() {
         let out = super::simple_format_sql(
             "select * from t where id in (select id from u) and x=1",
         );
-        assert!(out.contains("WHERE id in (select id from u)"), "{out}");
-        assert!(!out.contains("\n\nSELECT id"), "子查询不应被当成顶层语句: {out}");
+        assert!(
+            out.contains("WHERE id in (\n  SELECT id\n  FROM u\n)"),
+            "{out}"
+        );
+        assert!(!out.contains("\n\nSELECT id"), "{out}");
     }
 
     #[test]
@@ -1846,4 +1849,116 @@ EXECUTE stmt5;"#;
     fn format_sql_preserves_multiple_blank_lines() {
         let out = super::simple_format_sql("select 1;\n\n\nselect 2;");
         assert!(out.contains("SELECT 1;\n\n\nSELECT 2;"), "{out}");
+    }
+
+    #[test]
+    fn format_sql_does_not_insert_blank_between_comments() {
+        let out = super::simple_format_sql("-- c1\n-- c2\nselect 1");
+        assert!(out.contains("-- c1\n-- c2"), "{out}");
+        assert!(!out.contains("-- c1\n\n-- c2"), "不应凭空加空行: {out}");
+    }
+
+    #[test]
+    fn format_sql_preserves_blank_between_comments() {
+        let out = super::simple_format_sql("-- c1\n\n-- c2\nselect 1");
+        assert!(out.contains("-- c1\n\n-- c2"), "原文空行应保留: {out}");
+    }
+
+    #[test]
+    fn format_mongo_keeps_multiple_statements_separate() {
+        let out = super::format_mongo_command(
+            "db.recs_platform_flow.distinct('paymentChannel');\n\ndb.recon_result.distinct('platformMerchant');\n\n\ndb.recs_platform_flow.distinct('paymentMerchant');",
+        );
+        assert!(out.contains("db.recs_platform_flow.distinct(\"paymentChannel\");"), "{out}");
+        assert!(out.contains("db.recon_result.distinct(\"platformMerchant\");"), "{out}");
+        assert!(out.contains("db.recs_platform_flow.distinct(\"paymentMerchant\");"), "{out}");
+        // 原文 1 个空行 → 输出 1 个空行；2 个空行 → 2 个空行
+        assert!(out.contains(";\n\ndb.recon_result"), "{out}");
+        assert!(out.contains(";\n\n\ndb.recs_platform_flow"), "{out}");
+    }
+
+    #[test]
+    fn format_mongo_aligns_closing_brace_with_call() {
+        let out = super::format_mongo_command(
+            "db.st_cleaned_disbursement_result.deleteMany({\n    \"paymentChannel\": \"NG_PALMPAY\"\n  })",
+        );
+        assert_eq!(
+            out,
+            "db.st_cleaned_disbursement_result.deleteMany({\n  \"paymentChannel\": \"NG_PALMPAY\"\n})"
+        );
+    }
+
+    #[test]
+    fn format_mongo_indents_chained_methods() {
+        let out = super::format_mongo_command("db.c.find({'a':1}).sort({b:-1})");
+        assert!(
+            out.contains("\n})\n  .sort({\n    \"b\": -1\n  })"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn format_sql_splits_select_columns() {
+        let out = super::simple_format_sql("select a, b, c from t");
+        assert_eq!(out, "SELECT\n  a,\n  b,\n  c\nFROM t");
+    }
+
+    #[test]
+    fn format_sql_splits_select_columns_with_comment() {
+        let out = super::simple_format_sql("select a,\n-- c\n b from t");
+        assert!(out.contains("\n  -- c\n  b\n"), "{out}");
+    }
+
+    #[test]
+    fn format_sql_keeps_distinct_on_select_line() {
+        let out = super::simple_format_sql("select distinct a, b from t");
+        assert!(out.starts_with("SELECT DISTINCT\n  a,\n  b\nFROM t"), "{out}");
+    }
+
+    #[test]
+    fn format_sql_formats_derived_table_subquery() {
+        let out = super::simple_format_sql(
+            "select a,b from (select a,b from t where x=1) t where t.a=1",
+        );
+        assert!(
+            out.contains("FROM (\n  SELECT\n    a,\n    b\n  FROM t\n  WHERE x=1\n) t"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn format_sql_formats_scalar_subquery_column() {
+        let out = super::simple_format_sql(
+            "select (select max(x) from u) as m, a from t",
+        );
+        assert!(out.contains("(\n    SELECT max(x)\n    FROM u\n  ) as m"), "{out}");
+    }
+
+    #[test]
+    fn format_sql_splits_long_in_list() {
+        let out = super::simple_format_sql(
+            "select * from t where id in ('aaaaaaaaaa','bbbbbbbbbb','cccccccccc','dddddddddd','eeeeeeeeee')",
+        );
+        assert!(
+            out.contains("WHERE id in (\n  'aaaaaaaaaa',\n  'bbbbbbbbbb',\n  'cccccccccc',\n  'dddddddddd',\n  'eeeeeeeeee'\n)"),
+            "{out}"
+        );
+        let short = super::simple_format_sql("select * from t where id in (1,2)");
+        assert!(short.contains("in (1, 2)"), "{short}");
+    }
+
+    #[test]
+    fn format_sql_splits_long_boolean_group() {
+        let out = super::simple_format_sql(
+            "select * from t where (a like '%1111111111%' or b like '%2222222222%' or c like '%3333333333%' or d like '%4444444444%') and f=1",
+        );
+        assert!(out.contains("WHERE (\n  a like '%1111111111%'"), "{out}");
+        assert!(out.contains("\n  OR b like '%2222222222%'"), "{out}");
+        assert!(out.contains("\n  OR d like '%4444444444%'\n)"), "{out}");
+    }
+
+    #[test]
+    fn format_sql_keeps_short_boolean_group_inline() {
+        let out = super::simple_format_sql("select * from t where (a=1 or b=2) and c=3");
+        assert!(out.contains("WHERE (a=1 or b=2)"), "{out}");
     }

@@ -1853,14 +1853,23 @@ pub(super) fn handle_tab_action(&mut self, ctx: &egui::Context, action: TabUiAct
                     self.request_list_databases(Some(connection_id.clone()));
                 }
                 self.spawn_schema_load(connection_id.clone());
-                // 重新加载该连接的保存查询列表
+                // 查询库改为后台加载：历史最多 500 条，同步读 SQLite 会卡住 UI 线程
+                let tab_id = self.tabs.get(self.active_tab).and_then(|tab| match tab {
+                    WorkspaceTab::Query(query) => Some(query.id.clone()),
+                    _ => None,
+                });
+                if let Some(tab_id) = tab_id {
                     self.query_library_epoch = self.query_library_epoch.wrapping_add(1);
-                let (history, saved_queries, all_saved_queries) =
-                    load_query_library(&self.services, &connection_id);
-                if let Some(WorkspaceTab::Query(tab)) = self.tabs.get_mut(self.active_tab) {
-                    tab.history = history;
-                    tab.saved_queries = saved_queries;
-                    tab.all_saved_queries = all_saved_queries;
+                    let epoch = self.query_library_epoch;
+                    let services = self.services.clone();
+                    spawn_query_library_load(
+                        &mut self.pending_query_library,
+                        self.runtime.handle().clone(),
+                        &tab_id,
+                        epoch,
+                        &services,
+                        &connection_id,
+                    );
                 }
                 self.record_recent_tab();
             }

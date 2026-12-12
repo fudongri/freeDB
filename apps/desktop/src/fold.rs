@@ -10,7 +10,7 @@ pub struct FoldCandidate {
     pub open_line: usize,
     /// 开括号列（该行内 char 偏移）
     pub open_col: usize,
-    /// 折叠隐藏区起始 byte index = 开括号行换行之后
+    /// 折叠隐藏区起始 byte index = 开括号行的换行位置（隐藏区包含这个换行）
     pub hide_start: usize,
     /// 折叠隐藏区结束 byte index = 匹配的闭括号 ')' 之前
     pub hide_end: usize,
@@ -121,7 +121,7 @@ pub fn find_fold_candidates_for(sql: &str, kind: Option<core_domain::DatabaseKin
                                 out.push(FoldCandidate {
                                     open_line: line_of_char(sql, open_idx),
                                     open_col,
-                                    hide_start: nl_byte + '\n'.len_utf8(),
+                                    hide_start: nl_byte,
                                     hide_end: byte_pos,
                                 });
                             }
@@ -346,11 +346,11 @@ pub fn build_display(sql: &str, folds: &[FoldRegion], candidates: &[FoldCandidat
             sql_start: byte_to_char(sql, c.hide_start),
             sql_end: byte_to_char(sql, c.hide_end),
             display_start: display_cursor,
-            display_end: display_cursor + 2,
+            display_end: display_cursor + 1,
         };
+        // 折叠后直接接上原来的闭括号，显示为 `f(…)`，避免闭括号单独吊在下一行
         text.push('…');
-        text.push('\n');
-        display_cursor += 2;
+        display_cursor += 1;
         segments.push(seg);
         cursor = c.hide_end;
     }
@@ -395,8 +395,8 @@ mod tests {
     fn hides_after_open_line_newline() {
         let sql = "foo(\n  bar\n)\nbaz";
         let c = &find_fold_candidates(sql)[0];
-        // hide_start 是 "foo(\n" 之后，hide_end 是闭括号 ')' 之前
-        assert_eq!(&sql[c.hide_start..c.hide_end], "  bar\n");
+        // hide_start 是开括号行换行处，hide_end 是闭括号 ')' 之前
+        assert_eq!(&sql[c.hide_start..c.hide_end], "\n  bar\n");
     }
 
     #[test]
@@ -447,7 +447,7 @@ mod tests {
         let cands = find_fold_candidates(sql);
         let folds = vec![FoldRegion { open_line: cands[0].open_line, content_hash: fold_content_hash(sql, &cands[0]) }];
         let d = build_display(sql, &folds, &cands).unwrap();
-        assert_eq!(d.text, "f(\n…\n)\nbaz");
+        assert_eq!(d.text, "f(…)\nbaz");
     }
 
     #[test]
@@ -466,7 +466,7 @@ mod tests {
         let outer = cands.iter().find(|c| c.open_line == 1).unwrap();
         let folds = vec![FoldRegion { open_line: outer.open_line, content_hash: fold_content_hash(sql, outer) }];
         let d = build_display(sql, &folds, &cands).unwrap();
-        assert_eq!(d.text, "f(\n…\n)");
+        assert_eq!(d.text, "f(…)");
     }
 
     #[test]
@@ -479,7 +479,7 @@ mod tests {
         let sql_idx = sql.len(); // 末尾
         let disp = d.sql_to_display(sql_idx);
         // 整体文本与"替换折叠区为占位符"等价（char 级比较）
-        assert_eq!(d.text, sql.replace(&sql[cands[0].hide_start..cands[0].hide_end], "…\n"));
+        assert_eq!(d.text, sql.replace(&sql[cands[0].hide_start..cands[0].hide_end], "…"));
         // display 末尾索引回 sql 末尾
         let back = d.display_to_sql(disp);
         assert_eq!(back, sql_idx);
@@ -532,8 +532,8 @@ mod tests {
         let cands = find_fold_candidates(sql);
         let folds = vec![FoldRegion { open_line: cands[0].open_line, content_hash: fold_content_hash(sql, &cands[0]) }];
         let d = build_display(sql, &folds, &cands).unwrap();
-        // 删除 display 2..4（"…" 占位符及其前导换行）：起点落在折叠区之前（sql 2）、终点落在区内（sql 9，end-1=8 ∈ [hide_start, hide_end)）
-        let (ds, de, ins) = map_display_edit_to_sql(&d, sql, 2, 4, "");
+        // 删除 display 1..3（左括号 + 占位符）：终点落在折叠区内，返回无效信号
+        let (ds, de, ins) = map_display_edit_to_sql(&d, sql, 1, 3, "");
         assert_eq!((ds, de), (0, 0));
         assert_eq!(ins, "");
     }
@@ -548,7 +548,7 @@ mod tests {
         let folds = vec![FoldRegion { open_line: inner.open_line, content_hash: fold_content_hash(sql, inner) }];
         let d = build_display(sql, &folds, &cands).unwrap();
         // 注：hide_end 为闭括号 ')' 索引，隐藏区含闭括号前缩进（与 build_display_single_fold 语义一致）
-        assert_eq!(d.text, "f(\n  g(\n…\n)\n)");
+        assert_eq!(d.text, "f(\n  g(…)\n)");
     }
 
     #[test]
@@ -587,9 +587,9 @@ mod tests {
         let folds = vec![FoldRegion { open_line: cands[0].open_line, content_hash: fold_content_hash(sql, &cands[0]) }];
         let d = build_display(sql, &folds, &cands).unwrap();
         // 折叠区 = "©\n"，display 文本为前缀 + 占位符 + 闭括号
-        assert_eq!(d.text, "f(\n…\n)");
-        // segments 保持 char index 契约：隐藏区 char 区间 [3,5)
-        assert_eq!(d.segments[0].sql_start, 3);
+        assert_eq!(d.text, "f(…)");
+        // segments 保持 char index 契约：隐藏区包含开括号后的换行，从 2 开始
+        assert_eq!(d.segments[0].sql_start, 2);
         assert_eq!(d.segments[0].sql_end, 5);
     }
 
@@ -600,9 +600,9 @@ mod tests {
         let folds = vec![FoldRegion { open_line: cands[0].open_line, content_hash: fold_content_hash(sql, &cands[0]) }];
         let d = build_display(sql, &folds, &cands).unwrap();
         // 折叠区整行含中文注释，display 文本为前缀 + 占位符 + 闭括号
-        assert_eq!(d.text, "f(\n…\n)");
-        // segments 保持 char index 契约：隐藏区 char 区间 [3,17)
-        assert_eq!(d.segments[0].sql_start, 3);
+        assert_eq!(d.text, "f(…)");
+        // segments 保持 char index 契约：隐藏区包含开括号后的换行，从 2 开始
+        assert_eq!(d.segments[0].sql_start, 2);
         assert_eq!(d.segments[0].sql_end, 17);
     }
 
