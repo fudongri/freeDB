@@ -1846,6 +1846,17 @@ pub(super) fn render_query_editor(
     }
 }
 
+/// 程序化替换编辑器文本前，手动压入一个撤销点，保证 Cmd+Z 能恢复。
+pub(super) fn push_query_editor_undo(ctx: &egui::Context, tab_id: &str, previous: &str) {
+    let editor_id = egui::Id::from(format!("query-editor-{tab_id}"));
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, editor_id) {
+        let mut undoer = state.undoer();
+        undoer.add_undo(&previous.to_string());
+        state.set_undoer(undoer);
+        state.store(ctx, editor_id);
+    }
+}
+
 pub(super) fn editor_palette(visuals: &egui::Visuals, dark_variant: ui_theme::DarkVariant, light_variant: ui_theme::LightVariant) -> EditorPalette {
     EditorPalette::from(&ui_theme::Theme::from_visuals(visuals, dark_variant, light_variant).colors)
 }
@@ -3041,6 +3052,89 @@ pub(super) fn simple_format_sql(sql: &str) -> String {
     result.join("\n")
 }
 
+/// Mongo shell 风格的对象 key：合法标识符不补引号。
+fn mongo_key(key: &str) -> String {
+    let mut chars = key.chars();
+    let valid_first = chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$');
+    if valid_first && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
+        key.to_string()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""))
+    }
+}
+
+fn render_mongo_compact(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                "{}".to_string()
+            } else {
+                let parts: Vec<String> = map
+                    .iter()
+                    .map(|(key, value)| {
+                        format!("{}: {}", mongo_key(key), render_mongo_compact(value))
+                    })
+                    .collect();
+                format!("{{ {} }}", parts.join(", "))
+            }
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                "[]".to_string()
+            } else {
+                let parts: Vec<String> = items.iter().map(render_mongo_compact).collect();
+                format!("[{}]", parts.join(", "))
+            }
+        }
+        _ => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+/// Mongo 参数格式化：短对象/数组内联，长的按 2 空格递归展开。
+fn render_mongo_json(value: &serde_json::Value, indent: usize) -> String {
+    let compact = render_mongo_compact(value);
+    if compact.chars().count() <= 60 {
+        return compact;
+    }
+    match value {
+        serde_json::Value::Object(map) if !map.is_empty() => {
+            let mut output = String::from("{");
+            for (index, (key, value)) in map.iter().enumerate() {
+                output.push('\n');
+                output.push_str(&" ".repeat(indent + 2));
+                output.push_str(&mongo_key(key));
+                output.push_str(": ");
+                output.push_str(&render_mongo_json(value, indent + 2));
+                if index + 1 < map.len() {
+                    output.push(',');
+                }
+            }
+            output.push('\n');
+            output.push_str(&" ".repeat(indent));
+            output.push('}');
+            output
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            let mut output = String::from("[");
+            for (index, value) in items.iter().enumerate() {
+                output.push('\n');
+                output.push_str(&" ".repeat(indent + 2));
+                output.push_str(&render_mongo_json(value, indent + 2));
+                if index + 1 < items.len() {
+                    output.push(',');
+                }
+            }
+            output.push('\n');
+            output.push_str(&" ".repeat(indent));
+            output.push(']');
+            output
+        }
+        _ => compact,
+    }
+}
+
 pub(super) fn format_mongo_command(cmd: &str) -> String {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -3132,13 +3226,8 @@ pub(super) fn format_mongo_command(cmd: &str) -> String {
                 let json = normalize_mongo_to_json(trimmed_inner);
                 match serde_json::from_str::<serde_json::Value>(&json) {
                     Ok(val) => {
-                        let pretty = serde_json::to_string_pretty(&val).unwrap_or(json.clone());
-                        if pretty.len() > 60 || pretty.contains('\n') {
-                            // serde 已经按 2 空格缩进；此处不再叠加，闭合括号与调用行对齐
-                            formatted_methods.push(format!("{}({})", name, pretty));
-                        } else {
-                            formatted_methods.push(format!("{}({})", name, pretty));
-                        }
+                        let pretty = render_mongo_json(&val, 0);
+                        formatted_methods.push(format!("{}({})", name, pretty));
                     }
                     Err(_) => {
                         formatted_methods.push(format!("{}({})", name, trimmed_inner));
@@ -3240,11 +3329,19 @@ pub(super) fn format_mongo_command(cmd: &str) -> String {
                 if word == "true" || word == "false" || word == "null" || word == "undefined" {
                     if word == "undefined" { out.push_str("null"); } else { out.push_str(&word); }
                     i = j;
-                } else if i > 0 && matches!(chars[i - 1], '{' | ',') {
-                    out.push_str(&format!("\"{}\"", word));
-                    i = j;
                 } else {
-                    out.push_str(&word);
+                    // 跳过空白后如果紧跟冒号，说明是对象的 key（包括 $sum/$cond 这类操作符）
+                    let mut look = j;
+                    while look < len && chars[look].is_whitespace() {
+                        look += 1;
+                    }
+                    if look < len && chars[look] == ':' {
+                        out.push('"');
+                        out.push_str(&word);
+                        out.push('"');
+                    } else {
+                        out.push_str(&word);
+                    }
                     i = j;
                 }
                 continue;

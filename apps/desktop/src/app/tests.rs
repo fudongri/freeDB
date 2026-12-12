@@ -1884,15 +1884,17 @@ EXECUTE stmt5;"#;
         );
         assert_eq!(
             out,
-            "db.st_cleaned_disbursement_result.deleteMany({\n  \"paymentChannel\": \"NG_PALMPAY\"\n})"
+            "db.st_cleaned_disbursement_result.deleteMany({ paymentChannel: \"NG_PALMPAY\" })"
         );
     }
 
     #[test]
     fn format_mongo_indents_chained_methods() {
-        let out = super::format_mongo_command("db.c.find({'a':1}).sort({b:-1})");
+        let out = super::format_mongo_command(
+            "db.c.find({'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa':1,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb':2}).sort({b:-1})",
+        );
         assert!(
-            out.contains("\n})\n  .sort({\n    \"b\": -1\n  })"),
+            out.contains("\n})\n  .sort({ b: -1 })"),
             "{out}"
         );
     }
@@ -1961,4 +1963,17 @@ EXECUTE stmt5;"#;
     fn format_sql_keeps_short_boolean_group_inline() {
         let out = super::simple_format_sql("select * from t where (a=1 or b=2) and c=3");
         assert!(out.contains("WHERE (a=1 or b=2)"), "{out}");
+    }
+
+    #[test]
+    fn format_mongo_aggregation_with_dollar_operators() {
+        let out = super::format_mongo_command(
+            "db.c.aggregate([{$match:{$and:[{a:{$ne:1}},{b:{$nin:[\"x\",\"y\"]}}]}},{$group:{_id:{x:\"$x\"},total:{$sum:{$cond:[{$eq:[\"$_id.k\",\"EQUAL\"]},\"$count\",0]}}}}])",
+        );
+        assert!(out.contains("$match:"), "{out}");
+        assert!(out.contains("$sum:"), "{out}");
+        assert!(out.contains("$cond:"), "{out}");
+        assert!(out.contains("$eq:"), "{out}");
+        assert!(out.contains("$nin:"), "{out}");
+        assert!(out.trim_end().ends_with("])"), "{out}");
     }

@@ -623,11 +623,17 @@ pub(super) fn render_query_tab(
                                     let db_kind = conn_id.and_then(|cid|
                                         connections.iter().find(|c| c.id == cid).map(|c| c.kind)
                                     );
-                                    tab.sql = if db_kind == Some(DatabaseKind::MongoDb) {
-                                        format_mongo_command(&tab.sql)
+                                    let previous = tab.sql.clone();
+                                    let formatted = if db_kind == Some(DatabaseKind::MongoDb) {
+                                        format_mongo_command(&previous)
                                     } else {
-                                        simple_format_sql(&tab.sql)
+                                        simple_format_sql(&previous)
                                     };
+                                    if formatted != previous {
+                                        // 美化是程序化替换文本，需要手动补一个撤销点
+                                        push_query_editor_undo(ui.ctx(), &tab.id, &previous);
+                                        tab.sql = formatted;
+                                    }
                                 }
                                 // EXPLAIN 按钮（放在格式化后面）
                                 if !is_executing {
