@@ -685,6 +685,22 @@ pub(super) fn save_connection_form(&mut self) {
         self.execute_current_query(mode);
     }
 
+/// 重新执行当前结果页对应的语句：即使编辑器内容已改动，也重跑产生该结果的 SQL。
+pub(super) fn refresh_active_result(&mut self) {
+    let Some(WorkspaceTab::Query(tab)) = self.tabs.get(self.active_tab) else {
+        return;
+    };
+    if self.pending_query_executions.contains_key(&tab.id) {
+        self.status_message = tr!("该标签页已有语句正在执行").into();
+        return;
+    }
+    let Some(sql) = refresh_statement(tab) else {
+        self.status_message = tr!("没有可重新执行的查询").into();
+        return;
+    };
+    self.execute_current_query(ExecuteMode::Explicit(sql));
+}
+
 pub(super) fn execute_current_query(&mut self, mode: ExecuteMode) {
         // 文件标签页执行前先落盘，避免磁盘脚本落后于编辑器内容
         self.flush_file_tab_at(self.active_tab);
@@ -776,11 +792,9 @@ pub(super) fn execute_current_query(&mut self, mode: ExecuteMode) {
         // 先释放 query_tab 的可变借用，再调用 self 的方法
         // 「仅查询」模式：只要有一条非查询语句就整体拦截，避免误改数据
         if query_only
-            && let Some(blocked) = statements
-                .iter()
-                .find(|statement| !is_query_statement(statement.as_str(), kind))
+            && let Some(blocked) = find_query_only_violation(&statements, kind)
         {
-            let snippet: String = blocked.as_str().chars().take(80).collect();
+            let snippet: String = blocked.chars().take(80).collect();
             self.status_level = StatusLevel::Error;
             self.status_message = tr!("「仅查询」模式下只能执行查询语句").into();
             if let Some(WorkspaceTab::Query(query_tab)) = self.tabs.get_mut(self.active_tab) {
@@ -799,6 +813,8 @@ pub(super) fn execute_current_query(&mut self, mode: ExecuteMode) {
             Some(WorkspaceTab::Query(q)) => q,
             _ => return,
         };
+        // 记录本次完整执行批次，供结果区刷新原样重跑（多语句时保留所有结果页）
+        query_tab.last_execute_batch = Some(sql.clone());
 
         // 清空上一轮的结果页，避免多次执行后结果标签不断累积；
         // 本次执行内部的多条语句仍各自占用一个结果页
@@ -812,6 +828,7 @@ pub(super) fn execute_current_query(&mut self, mode: ExecuteMode) {
         query_tab.explain_view_mode = ExplainViewMode::Tree;
         query_tab.query_explain_json = None;
         query_tab.edit_context = None;
+        query_tab.edit_context_pending = false;
         query_tab.row_limit_applied = false;
         // Postgres 需要 FORMAT JSON
         let statements: Vec<String> = if is_explain && kind == DatabaseKind::Postgres {
@@ -1224,12 +1241,32 @@ pub(super) fn prepare_batch_save_data(&self) -> (Option<BatchSaveData>, AppServi
     /// 需要访问数据库才能确定的两种情况（`EXECUTE stmt` 回查、表名被变量截断）
     /// 一律放到后台任务，绝不在 UI 线程上等数据库往返。
     pub(super) fn try_init_query_edit_context(&mut self, trigger: QueryEditContextTrigger) {
+        if let Some(WorkspaceTab::Query(tab)) = self
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(t, WorkspaceTab::Query(q) if q.id == trigger.tab_id))
+        {
+            tab.edit_context_pending = true;
+        }
         let db_kind = self.database_kind_for_connection(&trigger.connection_id);
         let is_execute = trigger.sql.trim().to_ascii_lowercase().starts_with("execute ");
 
-        // 纯本地解析：直接 SELECT 场景
+        let execute_variable = is_execute
+            .then(|| Self::execute_variable_name(&trigger))
+            .flatten();
+
+        // 纯本地解析：直接 SELECT，或 EXECUTE + SET @var = CONCAT(...) 拼出的动态 SQL。
+        // 后者完全不依赖连接会话，避免 SELECT @var 落到连接池的另一条连接上。
         let local_resolved: Option<(TableRef, String)> = if is_execute {
-            None
+            prepared_statement_sql(&trigger.sql, &trigger.all_statements).and_then(|sql| {
+                analyze_simple_select(
+                    &sql,
+                    &trigger.connection_id,
+                    trigger.database.as_deref(),
+                    db_kind,
+                )
+                .map(|table| (table, sql))
+            })
         } else {
             parse_simple_select_table_with_context(
                 &trigger.sql,
@@ -1249,7 +1286,7 @@ pub(super) fn prepare_batch_save_data(&self) -> (Option<BatchSaveData>, AppServi
             })
         };
 
-        let execute_lookup = is_execute && Self::execute_variable_name(&trigger).is_some();
+        let execute_lookup = execute_variable.is_some() && local_resolved.is_none();
         let partial_lookup = local_resolved
             .as_ref()
             .is_some_and(|(tr, _)| self.needs_partial_table_lookup(tr, &trigger, db_kind));
@@ -1354,6 +1391,7 @@ pub(super) fn prepare_batch_save_data(&self) -> (Option<BatchSaveData>, AppServi
                 .find(|t| matches!(t, WorkspaceTab::Query(q) if q.id == trigger.tab_id))
             {
                 tab.edit_context = None;
+                tab.edit_context_pending = false;
                 let sel = tab.current_selections_mut();
                 sel.cell_selection_anchor = None;
                 sel.cell_selection_current = None;

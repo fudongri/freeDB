@@ -1235,6 +1235,22 @@ pub(super) fn render_query_tab(
                                             action = TabUiAction::ExportActiveResult(ExportFormat::Xlsx);
                                         }
                                     }
+                                    // 刷新：重新执行当前结果页对应的语句
+                                    if tab.active_bottom_tab == QueryBottomTab::Results {
+                                        let can_refresh = tab
+                                            .multi_statements
+                                            .get(tab.selected_result_index)
+                                            .is_some_and(|statement| !statement.trim().is_empty());
+                                        let tint = if can_refresh { chrome.text } else { chrome.weak_text };
+                                        let refresh_resp = refresh_icon_button(ui, tint);
+                                        if refresh_resp
+                                            .on_hover_text(tr!("重新执行查询"))
+                                            .clicked()
+                                            && can_refresh
+                                        {
+                                            action = TabUiAction::RefreshQueryResult;
+                                        }
+                                    }
                                     // 结果被默认 1000 行限制时，提供一键重跑全部
                                     if tab.active_bottom_tab == QueryBottomTab::Results
                                         && tab.row_limit_applied
@@ -1259,6 +1275,19 @@ pub(super) fn render_query_tab(
                                         ui.add_space(4.0);
                                     }
                                     ui.label(RichText::new(summary).size(chrome.fonts.sm).color(chrome.weak_text));
+                                    // 常驻只读标记：避免 hover tooltip 一闪而过
+                                    if tab.active_bottom_tab == QueryBottomTab::Results
+                                        && tab.result.is_some()
+                                        && tab.edit_context.is_none()
+                                        && !tab.edit_context_pending
+                                    {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(tr!("只读"))
+                                                .size(chrome.fonts.xs)
+                                                .color(chrome.weak_text),
+                                        );
+                                    }
                                     // 模型名（靠右，summary 左侧）
                                     if let Some(entry) = ai_model_store.models.get(ai_model_store.active_index) {
                                         ui.add_space(8.0);
@@ -1427,7 +1456,8 @@ pub(super) fn render_query_tab(
                                                 }
                                             }
                                         } else {
-                                            let result_action = render_result_table(ui, &tab.id, result, &mut tab.result_sort, false, &mut sel.selected_columns, &mut sel.column_selection_anchor, &mut sel.selected_result_rows, &mut sel.selected_result_row, &mut sel.selection_anchor_row, &mut tab.search, &mut tab.column_order, &mut tab.column_drag, &mut tab.result_column_widths, &mut tab.result_column_resize_drag, &mut tab.result_row_number_width, &mut tab.result_row_num_resize_drag, &mut sel.cell_selection_anchor, &mut sel.cell_selection_current, &mut sel.cell_selection_drag_started);
+                                            let result_serial = tab.result_serials.get(tab.selected_result_index).copied().unwrap_or(0);
+                                            let result_action = render_result_table(ui, &tab.id, result, result_serial, &mut tab.result_sort, false, &mut sel.selected_columns, &mut sel.column_selection_anchor, &mut sel.selected_result_rows, &mut sel.selected_result_row, &mut sel.selection_anchor_row, &mut tab.search, &mut tab.column_order, &mut tab.column_drag, &mut tab.result_column_widths, &mut tab.result_column_resize_drag, &mut tab.result_row_number_width, &mut tab.result_row_num_resize_drag, &mut sel.cell_selection_anchor, &mut sel.cell_selection_current, &mut sel.cell_selection_drag_started);
                                             if !matches!(result_action.action, TabUiAction::None) {
                                                 action = result_action.action;
                                             }

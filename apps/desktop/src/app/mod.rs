@@ -1114,6 +1114,8 @@ struct QueryTabState {
     error: Option<String>,
     active_bottom_tab: QueryBottomTab,
     last_executed_sql: Option<String>,
+    /// 产生当前结果集的完整执行批次（多语句时用于刷新原样重跑）
+    last_execute_batch: Option<String>,
     result_sort: TableSortState,
     /// 每个结果页独立的选区状态（行选中、列选中、矩形选区）
     result_selections: Vec<QueryResultSelectionState>,
@@ -1196,6 +1198,8 @@ struct QueryTabState {
     edit_context: Option<QueryEditContext>,
     /// 结果切换后标记需要重新分析编辑上下文
     pending_edit_context_analysis: bool,
+    /// 编辑上下文分析进行中（用于避免「只读」标记在加载期间闪烁）
+    edit_context_pending: bool,
     /// 手动编辑模式：等待用户输入表名
     manual_edit_prompt: bool,
     /// 流式模式的 AI 响应接收器
@@ -1257,6 +1261,7 @@ impl Clone for QueryTabState {
             error: self.error.clone(),
             active_bottom_tab: self.active_bottom_tab,
             last_executed_sql: self.last_executed_sql.clone(),
+            last_execute_batch: self.last_execute_batch.clone(),
             result_sort: self.result_sort.clone(),
             result_selections: self.result_selections.clone(),
             column_order: self.column_order.clone(),
@@ -1309,6 +1314,7 @@ impl Clone for QueryTabState {
             find: self.find.clone(),
             edit_context: self.edit_context.clone(),
             pending_edit_context_analysis: self.pending_edit_context_analysis,
+            edit_context_pending: self.edit_context_pending,
             manual_edit_prompt: self.manual_edit_prompt,
             ai_stream_rx: None,
             ai_task: None,
@@ -4670,6 +4676,7 @@ impl QueryTabState {
             error: None,
             active_bottom_tab: QueryBottomTab::Messages,
             last_executed_sql: None,
+            last_execute_batch: None,
             result_sort: TableSortState::default(),
             result_selections: Vec::new(),
             column_order: Vec::new(),
@@ -4721,6 +4728,7 @@ impl QueryTabState {
             find: EditorFindState::default(),
             edit_context: None,
             pending_edit_context_analysis: false,
+            edit_context_pending: false,
             manual_edit_prompt: false,
             ai_stream_rx: None,
             ai_task: None,
@@ -4870,6 +4878,8 @@ enum TabUiAction {
     ExecuteQuery(ExecuteMode),
     /// 结果区「显示全部」：跳过默认 LIMIT 1000，按上次模式重跑
     ExecuteQueryUnlimited,
+    /// 结果区刷新：重新执行当前结果页对应的语句
+    RefreshQueryResult,
     ExplainQuery(ExecuteMode),
     StopExecution,
     RefreshQueryHistory,
@@ -5222,12 +5232,15 @@ struct ResultTableActionResult {
     action: TabUiAction,
 }
 
-/// 结果单元格值查看器状态（双击单元格打开，只读）
+/// 只读结果单元格的内联编辑器状态（单击打开，可选中复制，修改不保存）
 #[derive(Clone)]
-struct QueryCellViewerState {
+struct QueryCellReadOnlyEditState {
     column: String,
     row_index: usize,
-    value: Option<String>,
+    /// 结果页序列号：切换/重新执行后旧编辑器不能继续显示
+    result_serial: u64,
+    input: String,
+    focus_requested: bool,
 }
 
 
@@ -5389,6 +5402,22 @@ fn format_relative_time(recorded_at: chrono::DateTime<chrono::Utc>) -> String {
 
 
 
+/// 当前结果页对应的原始语句（刷新重跑时使用，不依赖编辑器当前内容）。
+pub(in crate::app) fn result_page_statement(tab: &QueryTabState) -> Option<String> {
+    tab.multi_statements
+        .get(tab.selected_result_index)
+        .filter(|statement| !statement.trim().is_empty())
+        .cloned()
+}
+
+/// 刷新结果时应当重跑的 SQL：优先使用产生当前结果集的完整批次（保留多结果页），
+/// 没有批次记录时退回当前结果页对应的语句。
+pub(in crate::app) fn refresh_statement(tab: &QueryTabState) -> Option<String> {
+    tab.last_execute_batch
+        .clone()
+        .or_else(|| result_page_statement(tab))
+}
+
 /// 追加一个新的结果页并切换到它；历史结果页保留在标签里，可手动关闭。
 fn push_query_result(tab: &mut QueryTabState, mut result: QueryResult, statement: String) {
     // 先把当前展示的结果放回它的槽位，保证「数据只在 result 或槽位之一」
@@ -5504,6 +5533,7 @@ fn close_query_results(tab: &mut QueryTabState, anchor: usize, scope: QueryResul
     tab.result = display;
     // 结果页变化后重新分析可编辑上下文
     tab.pending_edit_context_analysis = true;
+    tab.edit_context_pending = true;
 }
 
 /// 切换当前展示的结果页。

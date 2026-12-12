@@ -671,6 +671,23 @@ pub(super) fn export_icon_button(ui: &mut egui::Ui, tint: egui::Color32) -> egui
     response
 }
 
+/// 刷新图标按钮：重新执行当前结果页对应的语句
+pub(super) fn refresh_icon_button(ui: &mut egui::Ui, tint: egui::Color32) -> egui::Response {
+    let size = egui::vec2(26.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, ui.visuals().widgets.hovered.corner_radius, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        egui::Image::new(egui::include_image!("../../assets/svg/refresh.svg"))
+            .fit_to_exact_size(egui::vec2(18.0, 18.0))
+            .tint(tint)
+            .paint_at(ui, egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, 1.0), egui::vec2(18.0, 18.0)));
+    }
+    response
+}
+
 pub(super) fn mini_button(ui: &mut egui::Ui, label: &str, style: ButtonStyle) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(label).size(style.font_size).color(style.text))

@@ -549,6 +549,7 @@ pub(super) fn poll_background_tasks(&mut self) {
                                         keep_receiver = false;
                                         // 只为本次执行产生的结果页准备编辑上下文触发器
                                         if query_tab.run_result_count > 0 {
+                                            query_tab.edit_context_pending = true;
                                             let stmt_sql = query_tab.multi_statements
                                                 .get(query_tab.selected_result_index)
                                                 .cloned()
@@ -1363,6 +1364,7 @@ pub(super) fn handle_tab_action(&mut self, ctx: &egui::Context, action: TabUiAct
             }
             TabUiAction::ExecuteQuery(mode) => self.execute_current_query(mode),
             TabUiAction::ExecuteQueryUnlimited => self.execute_last_query_unlimited(),
+            TabUiAction::RefreshQueryResult => self.refresh_active_result(),
             TabUiAction::ExplainQuery(mode) => self.execute_explain_query(mode),
             TabUiAction::StopExecution => {
                 // 只置位，不丢弃标志：收尾消息到达后才清空，避免取消未完成就能再次执行
@@ -2222,10 +2224,12 @@ pub(super) fn poll_create_table(&mut self) {
                                 committed_edit_this_frame: false,
                                 deferred_save_action: false,
                             });
+                            tab.edit_context_pending = false;
                         }
                         Err(_) => {
                             // 表定义加载失败，清除编辑上下文
                             tab.edit_context = None;
+                            tab.edit_context_pending = false;
                             let sel = tab.current_selections_mut();
                             sel.cell_selection_anchor = None;
                             sel.cell_selection_current = None;

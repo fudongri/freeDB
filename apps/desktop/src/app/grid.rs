@@ -11,6 +11,7 @@ pub(super) fn render_result_table(
     ui: &mut egui::Ui,
     tab_id: &str,
     result: &mut QueryResult,
+    result_serial: u64,
     sort_state: &mut TableSortState,
     sql_driven_sort: bool,
     selected_columns: &mut BTreeSet<usize>,
@@ -30,6 +31,14 @@ pub(super) fn render_result_table(
     cell_selection_drag_started: &mut bool,
 ) -> ResultTableActionResult {
     let palette = mac_ui_palette_from_ui(ui);
+    // 结果页切换/重新执行后，序列号变化，丢弃上一页遗留的内联编辑器
+    let readonly_edit_key = egui::Id::new(("query-cell-readonly-edit", tab_id));
+    if ui
+        .data(|data| data.get_temp::<QueryCellReadOnlyEditState>(readonly_edit_key))
+        .is_some_and(|state| state.result_serial != result_serial)
+    {
+        ui.data_mut(|data| data.remove::<QueryCellReadOnlyEditState>(readonly_edit_key));
+    }
     if result.columns.is_empty() {
         ui.label(tr!("当前语句没有结果集"));
         return ResultTableActionResult { sort_click: None, action: TabUiAction::None };
@@ -363,6 +372,75 @@ pub(super) fn render_result_table(
                                         let is_current_match = current_match_pos == Some((index, col_idx));
                                         let cell_value = row.get(column).unwrap_or(&QueryCellValue::Null);
                                         let in_selection = query_cell_in_selection(*cell_selection_anchor, *cell_selection_current, index, col_idx);
+                                        // 只读结果也允许进入内联编辑态：可拖选/复制，修改不会保存
+                                        let editor_state = ui.data(|data| {
+                                            data.get_temp::<QueryCellReadOnlyEditState>(readonly_edit_key)
+                                        });
+                                        if let Some(mut state) = editor_state.filter(|state| {
+                                            state.result_serial == result_serial
+                                                && state.row_index == index
+                                                && state.column == *column
+                                        }) {
+                                            // 刚打开的这一帧不判定失焦，避免编辑器一出现就关闭
+                                            let just_opened = state.focus_requested;
+                                            let editor_fill = table_active_cell_fill(&palette, fill, false, false);
+                                            ui.painter().rect_filled(
+                                                table_cell_fill_rect(ui.max_rect(), false),
+                                                0.0,
+                                                editor_fill,
+                                            );
+                                            let inner = egui::Frame::new()
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::new(1.0, palette.selection_stroke))
+                                                .inner_margin(egui::Margin::ZERO)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_height(28.0);
+                                                    egui::TextEdit::singleline(&mut state.input)
+                                                        .id(egui::Id::new((
+                                                            "query-cell-readonly-edit-widget",
+                                                            tab_id,
+                                                            index,
+                                                            column,
+                                                        )))
+                                                        .frame(false)
+                                                        .margin(egui::Margin::symmetric(4, 1))
+                                                        .desired_width(ui.available_width().max(24.0))
+                                                        .show(ui)
+                                                });
+                                            let mut output = inner.inner;
+                                            if state.focus_requested {
+                                                output.response.request_focus();
+                                                let cursor = egui::text::CCursor::new(state.input.chars().count());
+                                                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                                                output.state.store(ui.ctx(), output.response.id);
+                                                state.focus_requested = false;
+                                            }
+                                            let response = output.response;
+                                            let esc = ui.input_mut(|input| {
+                                                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                                            });
+                                            let enter = ui.input_mut(|input| {
+                                                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                            });
+                                            let clicked_outside = ui.input(|input| {
+                                                input.pointer.primary_clicked()
+                                                    && input.pointer.latest_pos().is_some_and(|pos| {
+                                                        !inner.response.rect.contains(pos)
+                                                    })
+                                            });
+                                            if !just_opened
+                                                && (esc || enter || clicked_outside || response.lost_focus())
+                                            {
+                                                ui.data_mut(|data| {
+                                                    data.remove::<QueryCellReadOnlyEditState>(readonly_edit_key);
+                                                });
+                                            } else {
+                                                ui.data_mut(|data| {
+                                                    data.insert_temp(readonly_edit_key, state);
+                                                });
+                                            }
+                                            return;
+                                        }
                                         let (response, _, _) = render_table_body_interactive_cell(
                                             ui,
                                             &palette,
@@ -382,15 +460,20 @@ pub(super) fn render_result_table(
                                             false,
                                             None,
                                         );
-                                        // 双击单元格：打开只读值查看器（DataGrip 式查看完整值）
-                                        if response.double_clicked() {
+                                        // 单击单元格：进入内联编辑态（只读，可选中复制）
+                                        if response.clicked() && !cell_value.is_binary() {
                                             ui.data_mut(|data| {
                                                 data.insert_temp(
-                                                    egui::Id::new(("query-cell-viewer", tab_id)),
-                                                    QueryCellViewerState {
+                                                    readonly_edit_key,
+                                                    QueryCellReadOnlyEditState {
                                                         column: column.clone(),
                                                         row_index: index,
-                                                        value: cell_value.as_text().map(|text| text.to_string()),
+                                                        result_serial,
+                                                        input: cell_value
+                                                            .as_text()
+                                                            .map(|text| text.to_string())
+                                                            .unwrap_or_default(),
+                                                        focus_requested: true,
                                                     },
                                                 );
                                             });
@@ -668,7 +751,6 @@ pub(super) fn render_result_table(
             }
             sort_click_result
         });
-    render_query_cell_viewer(ui, tab_id);
     let action = if let Some(row_act) = pending_row_action.into_inner() {
         row_act
     } else if let Some((copy_act, col_name, col_type)) = pending_header_copy.into_inner() {
@@ -1393,7 +1475,7 @@ pub(super) fn render_editable_result_table(
                                                 set_single_query_selection(selected_rows, selected_row, selection_anchor, row_index);
                                                 if !has_primary_key && !had_cell_selection {
                                                     action.set(Some(TabUiAction::ShowStatusError(
-                                                        tr!("该表没有主键，无法安全定位行，已禁止编辑").into(),
+                                                        tr!("该表没有主键，无法安全定位行，已禁止保存").into(),
                                                     )));
                                                 }
                                                 if !had_cell_selection && !cell_value.is_binary() {
@@ -2631,7 +2713,7 @@ pub(super) fn render_editable_table(ui: &mut egui::Ui, tab: &mut TableTabState) 
                                                     set_single_preview_selection(tab, row_index);
                                                     if !has_primary_key && !had_cell_selection {
                                                         action = TabUiAction::ShowStatusError(
-                                                            tr!("该表没有主键，无法安全定位行，已禁止编辑").into(),
+                                                            tr!("该表没有主键，无法安全定位行，已禁止保存").into(),
                                                         );
                                                     }
                                                     if !had_cell_selection
@@ -5082,55 +5164,5 @@ pub(super) fn should_table_handle_select_all(ctx: &egui::Context) -> bool {
     match focused {
         Some(id) => egui::widgets::text_edit::TextEditState::load(ctx, id).is_none(),
         None => true,
-    }
-}
-
-pub(super) fn render_query_cell_viewer(ui: &mut egui::Ui, tab_id: &str) {
-    let id = egui::Id::new(("query-cell-viewer", tab_id));
-    let Some(state) = ui.data(|data| data.get_temp::<QueryCellViewerState>(id)) else {
-        return;
-    };
-    let palette = mac_ui_palette_from_ui(ui);
-    let mut open = true;
-    egui::Window::new(tr!("单元格值"))
-        .id(egui::Id::new(("query-cell-viewer-window", tab_id)))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(560.0)
-        .default_height(320.0)
-        .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{} · {}", state.column, tr!("第 {} 行", state.row_index + 1)))
-                        .size(11.5)
-                        .color(palette.weak_text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(tr!("复制")).clicked() {
-                        ui.ctx().copy_text(state.value.clone().unwrap_or_else(|| "NULL".to_string()));
-                        ui.label(RichText::new(tr!("已复制 ✓")).size(11.0));
-                    }
-                });
-            });
-            ui.separator();
-            egui::ScrollArea::both()
-                .id_salt(format!("query-cell-viewer-scroll-{}", tab_id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| match &state.value {
-                    Some(value) if !value.is_empty() => {
-                        ui.add(
-                            egui::Label::new(RichText::new(value).monospace())
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .selectable(true),
-                        );
-                    }
-                    _ => {
-                        ui.label(RichText::new("(NULL)").italics().color(palette.weak_text));
-                    }
-                });
-        });
-    if !open {
-        ui.data_mut(|data| data.remove::<QueryCellViewerState>(id));
     }
 }

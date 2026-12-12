@@ -1509,3 +1509,256 @@ use super::structure::*;
             "定位时应展开连接/库祖先路径"
         );
     }
+
+    #[test]
+    fn result_page_statement_follows_selected_index() {
+        let mut tab = QueryTabState::new(None);
+        tab.multi_statements = vec!["select 1".to_string(), "select 2".to_string()];
+        tab.selected_result_index = 1;
+        assert_eq!(
+            super::result_page_statement(&tab).as_deref(),
+            Some("select 2")
+        );
+        tab.selected_result_index = 9;
+        assert!(super::result_page_statement(&tab).is_none());
+    }
+
+    #[test]
+    fn refresh_statement_prefers_last_batch() {
+        let mut tab = QueryTabState::new(None);
+        tab.multi_statements = vec!["EXECUTE stmt1".to_string()];
+        tab.selected_result_index = 0;
+        assert_eq!(
+            super::refresh_statement(&tab).as_deref(),
+            Some("EXECUTE stmt1"),
+            "没有批次记录时退回当前结果页语句"
+        );
+        tab.last_execute_batch = Some("SET @a = 1; EXECUTE stmt1; EXECUTE stmt2".to_string());
+        assert_eq!(
+            super::refresh_statement(&tab).as_deref(),
+            Some("SET @a = 1; EXECUTE stmt1; EXECUTE stmt2"),
+            "有批次记录时整批重跑，保留多结果页"
+        );
+    }
+
+    #[test]
+    fn resolves_dynamic_execute_sql_from_set_concat() {
+        let statements = vec![
+            "set @order_id:='PC1022881280481558607';".to_string(),
+            "set @db:= substring(@order_id,-2,1);".to_string(),
+            "set @tbl:= substring(@order_id,-1,1);".to_string(),
+            "set @sql1 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_order_original_',@tbl,' where order_id = \"',@order_id,'\"');".to_string(),
+            "prepare stmt1 from @sql1;".to_string(),
+            "EXECUTE stmt1;".to_string(),
+        ];
+        let sql = super::resolve_variable_value("@sql1", &statements).expect("应还原 @sql1");
+        assert!(sql.contains("testing_zeus_plutus_0.pmt_order_original_7"), "{sql}");
+        assert!(sql.contains("PC1022881280481558607"), "{sql}");
+        let table = super::analyze_simple_select(&sql, "conn", None, DatabaseKind::MySql)
+            .expect("应识别为单表查询");
+        assert_eq!(table.schema.as_deref(), Some("testing_zeus_plutus_0"));
+        assert_eq!(table.table, "pmt_order_original_7");
+    }
+
+    #[test]
+    fn set_value_tolerates_inline_hash_comment() {
+        let statements = vec!["set @id := 'abc'; # note".to_string()];
+        assert_eq!(
+            super::resolve_variable_value("@id", &statements).as_deref(),
+            Some("abc")
+        );
+    }
+
+    #[test]
+    fn substring_negative_beyond_length_is_empty() {
+        let statements = vec!["set @v := substring('abc', -5, 2);".to_string()];
+        assert_eq!(
+            super::resolve_variable_value("@v", &statements).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn analyze_select_keeps_database_for_postgres_schema() {
+        let table = super::analyze_simple_select(
+            "SELECT * FROM billing.orders WHERE id = 1",
+            "conn",
+            Some("app_db"),
+            DatabaseKind::Postgres,
+        )
+        .expect("simple select");
+        assert_eq!(table.schema.as_deref(), Some("billing"));
+        assert_eq!(
+            table.database.as_deref(),
+            Some("app_db"),
+            "PG 的 schema 不能当成库名"
+        );
+    }
+
+    #[test]
+    fn analyze_select_uses_qualified_database_for_mysql() {
+        let table = super::analyze_simple_select(
+            "SELECT * FROM other_db.orders",
+            "conn",
+            Some("app_db"),
+            DatabaseKind::MySql,
+        )
+        .expect("simple select");
+        assert_eq!(table.database.as_deref(), Some("other_db"));
+    }
+
+    #[test]
+    fn query_only_allows_prepared_select_batch() {
+        let statements = vec![
+            "-- SELECT @db;\nset @order_id:='PC1022881280481558607';".to_string(),
+            "set @db:= substring(@order_id,-2,1);".to_string(),
+            "set @tbl:= substring(@order_id,-1,1);".to_string(),
+            "set @sql1 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_order_original_',@tbl,' where order_id = \"',@order_id,'\"');".to_string(),
+            "prepare stmt1 from @sql1;".to_string(),
+            "EXECUTE stmt1;".to_string(),
+        ];
+        assert!(
+            super::find_query_only_violation(&statements, DatabaseKind::MySql).is_none(),
+            "整批应放行"
+        );
+    }
+
+    #[test]
+    fn query_only_blocks_prepared_delete() {
+        let statements = vec![
+            "set @sql = 'DELETE FROM t'".to_string(),
+            "prepare s from @sql".to_string(),
+            "execute s".to_string(),
+        ];
+        assert!(
+            super::find_query_only_violation(&statements, DatabaseKind::MySql).is_some(),
+            "还原出 DELETE 必须拦截"
+        );
+    }
+
+    #[test]
+    fn query_only_still_blocks_system_variable_set() {
+        assert!(
+            super::find_query_only_violation(
+                &["SET GLOBAL max_connections = 100".to_string()],
+                DatabaseKind::MySql
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn query_only_blocks_global_system_variable_set() {
+        for statement in [
+            "SET @@global.max_connections = 100",
+            "SET PERSIST max_connections = 100",
+        ] {
+            assert!(
+                super::find_query_only_violation(
+                    &[statement.to_string()],
+                    DatabaseKind::MySql
+                )
+                .is_some(),
+                "应拦截: {statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_only_allows_batch_with_leading_comments() {
+        let statements = vec![
+            "-- SELECT @db;\nset @order_id := 'PC1022881280481558607';".to_string(),
+            "-- SELECT @tbl;\nset @db := substring(@order_id, -2, 1);".to_string(),
+            "set @tbl := substring(@order_id, -1, 1);".to_string(),
+            "-- SELECT @sql;\nset @sql1 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_order_original_',@tbl,' where order_id = \"',@order_id,'\"');".to_string(),
+            "-- SELECT @sql;\nprepare stmt1 from @sql1;".to_string(),
+            "EXECUTE stmt1;".to_string(),
+        ];
+        assert!(
+            super::find_query_only_violation(&statements, DatabaseKind::MySql).is_none(),
+            "整批应放行"
+        );
+    }
+
+    #[test]
+    fn query_only_allows_real_dynamic_execute_script() {
+        use crate::sql_text::split_sql_statements_for;
+        let script = r#"set @order_id:='PC1022881280481558607'; #EB3125331976074297 EBPC713710659505750022
+set @db:= substring(@order_id,-2,1);
+set @tbl:= substring(@order_id,-1,1);
+
+-- SELECT @db;         
+-- SELECT @tbl;
+--   a
+set @sql1 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_order_original_',@tbl,
+' where order_id = "',@order_id,'"');
+set @sql2 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_payment_order_',@tbl,
+' where order_id = "',@order_id,'"');
+set @sql3 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_payment_flow_',@tbl,
+' where order_id = "',@order_id,'"');
+set @sql4 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_order_original_ext_',@tbl,
+' where order_id = "',@order_id,'"');
+set @sql5 = CONCAT('SELECT * from testing_zeus_plutus_',@db,'.pmt_payment_flow_ext_',@tbl,
+' where order_id = "',@order_id,'"');
+-- SELECT @sql;
+prepare stmt1 from @sql1;
+prepare stmt2 from @sql2;
+prepare stmt3 from @sql3;
+prepare stmt4 from @sql4;
+prepare stmt5 from @sql5;
+
+EXECUTE stmt1;
+EXECUTE stmt2;
+EXECUTE stmt3;
+EXECUTE stmt4;
+EXECUTE stmt5;"#;
+        let statements = split_sql_statements_for(script, DatabaseKind::MySql);
+        assert!(statements.len() >= 15, "拆句结果: {statements:#?}");
+        assert!(
+            super::find_query_only_violation(&statements, DatabaseKind::MySql).is_none(),
+            "整批应放行: {statements:#?}"
+        );
+    }
+
+    #[test]
+    fn query_only_blocks_reprepared_delete() {
+        let statements = vec![
+            "set @sql = 'SELECT 1'".to_string(),
+            "prepare s from @sql".to_string(),
+            "set @sql = 'DELETE FROM t'".to_string(),
+            "prepare s from @sql".to_string(),
+            "execute s".to_string(),
+        ];
+        assert!(
+            super::find_query_only_violation(&statements, DatabaseKind::MySql).is_some(),
+            "最后一次 PREPARE 是 DELETE，必须拦截"
+        );
+    }
+
+    #[test]
+    fn query_only_allows_reprepared_select() {
+        let statements = vec![
+            "set @sql = 'DELETE FROM t'".to_string(),
+            "prepare s from @sql".to_string(),
+            "set @sql = 'SELECT 1'".to_string(),
+            "prepare s from @sql".to_string(),
+            "execute s".to_string(),
+        ];
+        assert!(
+            super::find_query_only_violation(&statements, DatabaseKind::MySql).is_none(),
+            "执行时最后准备的是 SELECT，应放行"
+        );
+    }
+
+    #[test]
+    fn prepared_sql_is_none_when_executions_differ() {
+        let statements = vec![
+            "set @sql = 'SELECT 1'".to_string(),
+            "prepare s from @sql".to_string(),
+            "execute s".to_string(),
+            "set @sql = 'SELECT 2'".to_string(),
+            "prepare s from @sql".to_string(),
+            "execute s".to_string(),
+        ];
+        assert!(super::prepared_statement_sql("execute s", &statements).is_none());
+    }

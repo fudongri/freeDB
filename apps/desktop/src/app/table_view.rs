@@ -1,7 +1,6 @@
 //! 表/结果展示辅助：列宽估算、单元格文本、排序与汇总列。
 
 use super::*;
-use super::structure::*;
 use i18n::tr;
 
 /// 检测 SQL 是否为简单单表 SELECT 查询（无 JOIN/子查询/聚合等）。
@@ -63,7 +62,9 @@ pub(super) fn has_variable_definition(
         let stripped = Regex::new(r#"--[^\n]*|/\*[\s\S]*?\*/"#)
             .ok().map(|r| r.replace_all(s, " ").to_string())
             .unwrap_or_else(|| s.to_string());
-        let lower = stripped.to_ascii_lowercase();
+        let lower = strip_leading_sql_comments(&stripped)
+            .trim()
+            .to_ascii_lowercase();
         lower.starts_with("set ") && lower.contains(&var_lower)
     })
 }
@@ -78,13 +79,16 @@ pub(super) fn extract_prepare_var_name(
             .ok()?
             .replace_all(prep_sql, " ")
             .to_string();
-        let prep_norm = prep_stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prep_norm = strip_leading_sql_comments(&prep_stripped)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let prep_lower = prep_norm.to_ascii_lowercase();
         if prep_lower.starts_with("prepare ") {
             let after_prepare = &prep_lower[8..];
             let parts: Vec<&str> = after_prepare.split_whitespace().collect();
             if parts.len() >= 3 && parts[0] == stmt_name_lower && parts[1] == "from" {
-                let var_name = parts[2];
+                let var_name = parts[2].trim_end_matches([';', ',']);
                 if var_name.starts_with('@') {
                     return Some(var_name.to_string());
                 }
@@ -92,142 +96,6 @@ pub(super) fn extract_prepare_var_name(
         }
     }
     None
-}
-
-/// 从表达式（字符串字面量或 CONCAT）中提取表名，返回 (TableRef, 解析出的SQL)
-pub(super) fn extract_table_from_expression(
-    expr: &str,
-    connection_id: &str,
-    database: Option<&str>,
-    kind: DatabaseKind,
-) -> Option<(TableRef, String)> {
-    let expr_trimmed = expr.trim();
-
-    // 情况1: 直接字符串字面量 'SELECT * from schema.table where ...'
-    if expr_trimmed.starts_with('\'') {
-        let inner = extract_string_literal(expr_trimmed)?;
-        if let Some(table_ref) = analyze_simple_select(&inner, connection_id, database, kind) {
-            return Some((table_ref, inner));
-        }
-    }
-
-    // 情况2: CONCAT('SELECT * from prefix', @var, '.table_part', @var, ...)
-    let concat_lower = expr_trimmed.to_ascii_lowercase();
-    if concat_lower.starts_with("concat(") || concat_lower.starts_with("concat (") {
-        let inner_start = expr_trimmed.find('(')? + 1;
-        let inner_end = find_matching_paren(expr_trimmed, inner_start - 1)?;
-        let inner = &expr_trimmed[inner_start..inner_end];
-        // 提取所有字符串字面量
-        let literals = extract_all_string_literals(inner);
-        if literals.is_empty() {
-            return None;
-        }
-        // 拼接字面量作为解析后的 SQL
-        let reconstructed = literals.join("");
-        if let Some(table_ref) = analyze_simple_select(&reconstructed, connection_id, database, kind) {
-            return Some((table_ref, reconstructed));
-        }
-        // 如果拼接后无法解析，尝试从字面量中提取表名模式
-        if let Some(table_ref) = extract_table_from_concat_literals(&literals, connection_id, database, kind) {
-            return Some((table_ref, reconstructed));
-        }
-    }
-    None
-}
-
-/// 从 CONCAT 的字面量片段中推断表名
-pub(super) fn extract_table_from_concat_literals(
-    literals: &[String],
-    connection_id: &str,
-    database: Option<&str>,
-    kind: DatabaseKind,
-) -> Option<TableRef> {
-    // 拼接所有字面量
-    let combined = literals.join("");
-    let lower = combined.to_ascii_lowercase();
-
-    // 找 "from " 后面的内容
-    let from_pos = lower.find("from ")?;
-    let after_from = &combined[from_pos + 5..];
-    let _after_from_lower = &lower[from_pos + 5..];
-
-    // 提取表名部分（可能被变量截断，如 "testing_zeus_plutus_" + @db + ".pmt_order_original_" + @tbl）
-    // 尝试匹配 schema.table 模式
-    let from_re = Regex::new(r#"(?i)([`"\w]+(?:\.[`"\w]+)?)"#).ok()?;
-    if let Some(caps) = from_re.captures(after_from) {
-        let token = caps.get(1)?.as_str();
-        // 可能包含尾部下划线（被变量截断），去掉
-        let cleaned = token.trim_end_matches('_');
-        let (schema, table_name) = if let Some(dot_pos) = cleaned.rfind('.') {
-            let s = &cleaned[..dot_pos];
-            let t = &cleaned[dot_pos + 1..];
-            (Some(unquote_identifier(s, kind)), unquote_identifier(t, kind))
-        } else {
-            (None, unquote_identifier(cleaned, kind))
-        };
-        if !table_name.is_empty() {
-            return Some(TableRef {
-                connection_id: connection_id.to_string(),
-                database: database.map(|s| s.to_string()),
-                schema,
-                table: table_name,
-                is_view: false,
-            });
-        }
-    }
-    None
-}
-
-/// 提取单引号字符串字面量内容
-pub(super) fn extract_string_literal(s: &str) -> Option<String> {
-    if !s.starts_with('\'') {
-        return None;
-    }
-    let mut result = String::new();
-    let mut chars = s[1..].chars();
-    loop {
-        match chars.next() {
-            None => break,
-            Some('\'') => {
-                // 检查是否是转义的 ''
-                if chars.clone().next() == Some('\'') {
-                    result.push('\'');
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            Some(c) => result.push(c),
-        }
-    }
-    Some(result)
-}
-
-/// 提取表达式中所有单引号字符串字面量
-pub(super) fn extract_all_string_literals(s: &str) -> Vec<String> {
-    let mut literals = Vec::new();
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            let mut lit = String::new();
-            loop {
-                match chars.next() {
-                    None => break,
-                    Some('\'') => {
-                        if chars.peek() == Some(&'\'') {
-                            lit.push('\'');
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(c) => lit.push(c),
-                }
-            }
-            literals.push(lit);
-        }
-    }
-    literals
 }
 
 /// 当表名/模式名被变量截断（以 _ 结尾）时，在 schema cache 中前缀匹配实际表名
@@ -335,6 +203,473 @@ pub(super) fn resolve_partial_table_ref(
     None
 }
 
+/// 在客户端解析脚本里 `SET @var = ...` 的字符串值。
+/// 支持字符串字面量、@变量、CONCAT、SUBSTRING/SUBSTR/MID、LEFT、RIGHT，
+/// 用于 `PREPARE ... FROM @var` + `EXECUTE ...` 场景下还原真实 SQL，
+/// 避免依赖连接池里同一会话的用户变量。
+pub(super) fn resolve_variable_value(var_name: &str, statements: &[String]) -> Option<String> {
+    let target = var_name.trim().trim_start_matches('@').to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let mut values: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for statement in statements {
+        let stripped = Regex::new(r"--[^\n]*|/\*[\s\S]*?\*/")
+            .ok()?
+            .replace_all(statement, " ")
+            .to_string();
+        let text = strip_leading_sql_comments(&stripped).trim();
+        if !text.to_ascii_lowercase().starts_with("set ") {
+            continue;
+        }
+        let rest = text[4..].trim_start();
+        let Some((left, right)) = split_set_assignment(rest) else {
+            continue;
+        };
+        let left = left.trim().trim_end_matches(':').trim();
+        if !left.starts_with('@') {
+            continue;
+        }
+        let name = left[1..].trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        match eval_set_expression(right.trim(), &values) {
+            Some(value) => {
+                values.insert(name.clone(), value);
+            }
+            None => {
+                values.remove(&name);
+            }
+        }
+        if name == target {
+            return values.get(&target).cloned();
+        }
+    }
+    None
+}
+
+/// 去掉语句开头的空白与注释（`--` / `#` / `/* */`）。
+fn strip_leading_sql_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if text.starts_with("--") || text.starts_with('#') {
+            match text.find('\n') {
+                Some(index) => text = &text[index + 1..],
+                None => return "",
+            }
+        } else if text.starts_with("/*") {
+            match text.find("*/") {
+                Some(index) => text = &text[index + 2..],
+                None => return "",
+            }
+        } else {
+            return text;
+        }
+    }
+}
+
+/// 提取 `EXECUTE stmt` 里的语句名（小写）。
+fn execute_statement_name(statement: &str) -> Option<String> {
+    let trimmed = statement.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("execute ") {
+        return None;
+    }
+    let name = trimmed.get(8..)?.split_whitespace().next()?;
+    let name = name
+        .trim_matches(|ch: char| matches!(ch, ';' | ','))
+        .trim()
+        .to_ascii_lowercase();
+    (!name.is_empty()).then_some(name)
+}
+
+/// 解析 `PREPARE name FROM source`，返回 (小写语句名, source 原文)。
+fn parse_prepare_statement(statement: &str) -> Option<(String, String)> {
+    let trimmed = statement.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("prepare ") {
+        return None;
+    }
+    let rest = trimmed.get(8..)?.trim_start();
+    let name_end = rest.find(char::is_whitespace)?;
+    let name = rest[..name_end]
+        .trim_matches(|ch: char| matches!(ch, ';' | ','))
+        .trim()
+        .to_ascii_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    let after_name = rest[name_end..].trim_start();
+    if !after_name.get(..4)?.eq_ignore_ascii_case("from") {
+        return None;
+    }
+    let source = after_name[4..].trim_start().trim_end_matches(';').trim();
+    if source.is_empty() {
+        return None;
+    }
+    Some((name, source.to_string()))
+}
+
+/// 把 `EXECUTE stmt` 还原成对应 `PREPARE` 的真实 SQL。
+/// 按脚本顺序模拟 `SET` / `PREPARE`，同一语句名被多次准备且结果不同时视为歧义，返回 None。
+pub(super) fn prepared_statement_sql(statement: &str, all_statements: &[String]) -> Option<String> {
+    let target = execute_statement_name(statement)?;
+    let mut values: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut prepared: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut resolved: Option<String> = None;
+    let mut ambiguous = false;
+    for raw in all_statements {
+        let trimmed = strip_leading_sql_comments(raw)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("set ") {
+            if let Some((left, right)) = split_set_assignment(trimmed[4..].trim_start()) {
+                let left = left.trim().trim_end_matches(':').trim();
+                if let Some(name) = left.strip_prefix('@') {
+                    let name = name.trim().to_ascii_lowercase();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    match eval_set_expression(right.trim(), &values) {
+                        Some(value) => {
+                            values.insert(name, value);
+                        }
+                        None => {
+                            values.remove(&name);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((name, source)) = parse_prepare_statement(trimmed) {
+            match eval_set_expression(&source, &values) {
+                Some(sql) => {
+                    prepared.insert(name, sql);
+                }
+                None => {
+                    prepared.remove(&name);
+                }
+            }
+            continue;
+        }
+        if execute_statement_name(trimmed).as_deref() == Some(target.as_str()) {
+            match prepared.get(&target) {
+                Some(sql) => {
+                    if resolved.as_ref().is_some_and(|previous| previous != sql) {
+                        ambiguous = true;
+                    }
+                    resolved = Some(sql.clone());
+                }
+                None => {
+                    ambiguous = true;
+                }
+            }
+        }
+    }
+    if ambiguous {
+        None
+    } else {
+        resolved
+    }
+}
+
+/// 「仅查询」模式：按顺序模拟 `SET @var` / `PREPARE` / `EXECUTE`，
+/// 返回第一条不允许执行的语句；全部只读时返回 None。
+pub(super) fn find_query_only_violation(
+    statements: &[String],
+    kind: DatabaseKind,
+) -> Option<String> {
+    let mut values: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut prepared: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for raw in statements {
+        let trimmed = strip_leading_sql_comments(raw)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("set ") {
+            // 服务器级 SET 仍然拦截（`SET @@global.*` 也以 `set @` 开头，先判断）
+            if lower.starts_with("set global")
+                || lower.starts_with("set persist")
+                || lower.starts_with("set @@global")
+            {
+                return Some(raw.clone());
+            }
+            if let Some((left, right)) = split_set_assignment(trimmed[4..].trim_start()) {
+                let left = left.trim().trim_end_matches(':').trim();
+                if let Some(name) = left.strip_prefix('@') {
+                    let name = name.trim().to_ascii_lowercase();
+                    if !name.is_empty() {
+                        match eval_set_expression(right.trim(), &values) {
+                            Some(value) => {
+                                values.insert(name, value);
+                            }
+                            None => {
+                                values.remove(&name);
+                            }
+                        }
+                    }
+                }
+            }
+            if !lower.starts_with("set @") && !is_query_statement(trimmed, kind) {
+                return Some(raw.clone());
+            }
+            continue;
+        }
+        if let Some((name, source)) = parse_prepare_statement(trimmed) {
+            match eval_set_expression(&source, &values) {
+                Some(sql) => {
+                    prepared.insert(name, sql);
+                }
+                None => {
+                    prepared.remove(&name);
+                }
+            }
+            continue;
+        }
+        if lower.starts_with("deallocate prepare") {
+            continue;
+        }
+        if let Some(name) = execute_statement_name(trimmed) {
+            match prepared.get(&name) {
+                Some(sql) if is_query_statement(sql, kind) => continue,
+                _ => return Some(raw.clone()),
+            }
+        }
+        if !is_query_statement(trimmed, kind) {
+            return Some(raw.clone());
+        }
+    }
+    None
+}
+
+/// 找到 `SET` 赋值里的 `=`（忽略字符串内的等号）。/// 找到 `SET` 赋值里的 `=`（忽略字符串内的等号）。
+fn split_set_assignment(input: &str) -> Option<(&str, &str)> {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '\'' => in_string = false,
+                _ => {}
+            }
+        } else if ch == '\'' {
+            in_string = true;
+        } else if ch == '=' {
+            return Some((&input[..index], &input[index + 1..]));
+        }
+    }
+    None
+}
+
+/// 表达式求值：字符串字面量 / @变量 / CONCAT / SUBSTRING / LEFT / RIGHT。
+fn eval_set_expression(
+    expression: &str,
+    values: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let expression = expression.trim().trim_end_matches(';').trim();
+    if expression.is_empty() {
+        return None;
+    }
+    if expression.starts_with('\'') {
+        let (value, rest) = parse_set_string_literal(expression)?;
+        return expression_ends(rest).then_some(value);
+    }
+    if expression.starts_with('@') {
+        let name: String = expression[1..]
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+            .collect();
+        if name.is_empty() {
+            return None;
+        }
+        return values.get(&name.to_ascii_lowercase()).cloned();
+    }
+    let (function, inner) = split_function_call(expression)?;
+    let arguments = split_call_arguments(inner);
+    match function.as_str() {
+        "concat" => {
+            let mut result = String::new();
+            for argument in &arguments {
+                result.push_str(&eval_set_expression(argument, values)?);
+            }
+            Some(result)
+        }
+        "substring" | "substr" | "mid" => eval_set_substring(&arguments, values),
+        "left" => {
+            if arguments.len() != 2 {
+                return None;
+            }
+            let value = eval_set_expression(arguments[0], values)?;
+            let count = parse_set_integer(arguments[1])?.max(0) as usize;
+            Some(value.chars().take(count).collect())
+        }
+        "right" => {
+            if arguments.len() != 2 {
+                return None;
+            }
+            let value = eval_set_expression(arguments[0], values)?;
+            let count = parse_set_integer(arguments[1])?.max(0) as usize;
+            let chars: Vec<char> = value.chars().collect();
+            Some(chars[chars.len().saturating_sub(count)..].iter().collect())
+        }
+        _ => None,
+    }
+}
+
+/// SUBSTRING(str, pos[, len])，pos 支持负数（从末尾数）。
+fn eval_set_substring(
+    arguments: &[&str],
+    values: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if arguments.len() < 2 || arguments.len() > 3 {
+        return None;
+    }
+    let value = eval_set_expression(arguments[0], values)?;
+    let position = parse_set_integer(arguments[1])?;
+    let chars: Vec<char> = value.chars().collect();
+    if position == 0 {
+        return Some(String::new());
+    }
+    let start = if position > 0 {
+        (position - 1) as usize
+    } else {
+        let offset = position.unsigned_abs() as usize;
+        // MySQL：负数位置超出字符串长度时返回空串
+        if offset > chars.len() {
+            return Some(String::new());
+        }
+        chars.len() - offset
+    };
+    if start >= chars.len() {
+        return Some(String::new());
+    }
+    let take = if arguments.len() == 3 {
+        parse_set_integer(arguments[2])?.max(0) as usize
+    } else {
+        chars.len() - start
+    };
+    let end = (start + take).min(chars.len());
+    Some(chars[start..end].iter().collect())
+}
+
+fn parse_set_integer(input: &str) -> Option<i64> {
+    input.trim().trim_start_matches('+').parse().ok()
+}
+
+/// 解析 SQL 单引号字符串字面量，返回内容与剩余部分。
+fn parse_set_string_literal(input: &str) -> Option<(String, &str)> {
+    if !input.starts_with('\'') {
+        return None;
+    }
+    let mut value = String::new();
+    let mut iter = input.char_indices().skip(1).peekable();
+    while let Some((index, ch)) = iter.next() {
+        match ch {
+            '\\' => {
+                if let Some((_, next)) = iter.next() {
+                    value.push(next);
+                }
+            }
+            '\'' => {
+                if let Some((_, '\'')) = iter.peek() {
+                    iter.next();
+                    value.push('\'');
+                } else {
+                    return Some((value, &input[index + ch.len_utf8()..]));
+                }
+            }
+            _ => value.push(ch),
+        }
+    }
+    None
+}
+
+/// 表达式结束后只允许分号或注释（例如 `SET ...; # note`）。
+fn expression_ends(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    rest.is_empty()
+        || rest.starts_with(';')
+        || rest.starts_with('#')
+        || rest.starts_with("--")
+        || rest.starts_with("/*")
+}
+
+/// 解析 `func(args)`，要求函数名是合法标识符，返回小写函数名与括号内文本。
+fn split_function_call(expression: &str) -> Option<(String, &str)> {
+    let open = expression.find('(')?;
+    let name = expression[..open].trim();
+    if name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (offset, ch) in expression[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let after = &expression[open + offset + 1..];
+                    if !expression_ends(after) {
+                        return None;
+                    }
+                    return Some((
+                        name.to_ascii_lowercase(),
+                        &expression[open + 1..open + offset],
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 按顶层逗号拆分函数参数（忽略字符串与嵌套括号里的逗号）。
+fn split_call_arguments(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '\'' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_string = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(input[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 /// 分析简单 SELECT 语句，提取单表引用
 pub(super) fn analyze_simple_select(
     sql: &str,
@@ -405,9 +740,19 @@ pub(super) fn analyze_simple_select(
         return None;
     }
 
+    // MySQL 的 schema 就是 database；PostgreSQL/SQLite 的 schema 不能当库名，
+    // 否则保存修改时会连接到错误的数据库。
+    let database = match kind {
+        DatabaseKind::MySql => schema
+            .clone()
+            .or_else(|| database.map(|value| value.to_string())),
+        DatabaseKind::Postgres | DatabaseKind::Sqlite | DatabaseKind::MongoDb => {
+            database.map(|value| value.to_string())
+        }
+    };
     Some(TableRef {
         connection_id: connection_id.to_string(),
-        database: schema.as_ref().map(|s| s.to_string()).or_else(|| database.map(|s| s.to_string())),
+        database,
         schema,
         table: table_name,
         is_view: false,
