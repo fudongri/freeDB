@@ -714,13 +714,11 @@ async fn execute_mongo_command(
                     .await
                     .map_err(map_mongo_error)?;
                 tracing::info!("[MongoDB] find 执行耗时: {}ms", t0.elapsed().as_millis());
-                let (columns, rows, mongo_types, truncated) =
-                    collect_cursor(&mut cursor, Some(core_domain::MAX_QUERY_ROWS)).await?;
-                let msg = Some(if truncated {
-                    tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS).to_string()
-                } else {
-                    tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string())
-                });
+                let (columns, rows, mongo_types, _truncated) =
+                    collect_cursor(&mut cursor, None).await?;
+                let msg = Some(
+                    tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string()),
+                );
                 Ok((columns, rows, None, msg, mongo_types))
             }
             "findOne" => {
@@ -754,13 +752,11 @@ async fn execute_mongo_command(
                     .await
                     .map_err(map_mongo_error)?;
                 tracing::info!("[MongoDB] aggregate 执行耗时: {}ms", t0.elapsed().as_millis());
-                let (columns, rows, mongo_types, truncated) =
-                    collect_cursor(&mut cursor, Some(core_domain::MAX_QUERY_ROWS)).await?;
-                let msg = Some(if truncated {
-                    tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS).to_string()
-                } else {
-                    tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string())
-                });
+                let (columns, rows, mongo_types, _truncated) =
+                    collect_cursor(&mut cursor, None).await?;
+                let msg = Some(
+                    tr!("查询完成，返回 {} 条记录").replace("{}", &rows.len().to_string()),
+                );
                 Ok((columns, rows, None, msg, mongo_types))
             }
             "count" | "countDocuments" => {

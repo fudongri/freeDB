@@ -302,7 +302,7 @@ impl DatabaseDriver for SqliteDriver {
             quote_ident(&table.table),
             limit
         );
-        query_rows(conn, &sql, None).await
+        query_rows(conn, &sql).await
     }
 
     async fn execute_sql(
@@ -321,11 +321,8 @@ impl DatabaseDriver for SqliteDriver {
                 let c = conn.blocking_lock();
                 let mut stmt = c.prepare(&sql)?;
                 if stmt.column_count() > 0 {
-                    let (columns, rows, truncated) =
-                        read_statement_rows(&mut stmt, Some(core_domain::MAX_QUERY_ROWS))?;
-                    let message = truncated
-                        .then(|| tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS));
-                    Ok((columns, rows, None, message))
+                    let (columns, rows) = read_statement_rows(&mut stmt)?;
+                    Ok((columns, rows, None, None))
                 } else {
                     // 无结果集：普通 INSERT/UPDATE/DELETE/DDL，以及 PRAGMA foreign_keys=ON 这类语句
                     drop(stmt);
@@ -441,7 +438,7 @@ impl DatabaseDriver for SqliteDriver {
     ) -> AppResult<QueryResult> {
         let conn = sqlite_conn(handle)?;
         let sql = format!("SELECT * FROM {}", quote_ident(&table.table));
-        query_rows(conn, &sql, None).await
+        query_rows(conn, &sql).await
     }
 
     async fn load_tables_summary(
@@ -547,38 +544,32 @@ fn query_table_sizes(c: &Connection) -> rusqlite::Result<BTreeMap<String, (i64, 
     Ok(map)
 }
 
-async fn query_rows(
-    conn: SharedConn,
-    sql: &str,
-    max_rows: Option<usize>,
-) -> AppResult<QueryResult> {
+async fn query_rows(conn: SharedConn, sql: &str) -> AppResult<QueryResult> {
     let start = Instant::now();
     let sql = sql.to_string();
     run_blocking(conn, move |c| {
         let mut stmt = c.prepare(&sql)?;
-        read_statement_rows(&mut stmt, max_rows)
+        read_statement_rows(&mut stmt)
     })
     .await
-    .map(|(columns, rows, truncated)| {
-        let message = truncated.then(|| tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS));
+    .map(|(columns, rows)| {
         QueryResult {
             columns,
             rows,
             affected_rows: None,
             elapsed_ms: start.elapsed().as_millis(),
-            message,
+            message: None,
             mongo_types: HashMap::new(),
             switched_database: None,
         }
     })
 }
 
-/// 在已 prepared 的查询语句上逐行读取，沿用列去重、sqlite_cell 映射与 max_rows 截断逻辑。
-/// 返回 (columns, rows, truncated)。
+/// 在已 prepared 的查询语句上逐行读取，沿用列去重与 sqlite_cell 映射。
+/// 返回 (columns, rows)。
 fn read_statement_rows(
     stmt: &mut rusqlite::Statement<'_>,
-    max_rows: Option<usize>,
-) -> rusqlite::Result<(Vec<String>, Vec<BTreeMap<String, QueryCellValue>>, bool)> {
+) -> rusqlite::Result<(Vec<String>, Vec<BTreeMap<String, QueryCellValue>>)> {
     let raw_columns: Vec<String> = stmt
         .column_names()
         .iter()
@@ -593,18 +584,11 @@ fn read_statement_rows(
         Ok(m)
     })?;
     let mut rows: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
-    let mut truncated = false;
     while let Some(row) = mapped.next() {
-        if let Some(max) = max_rows
-            && rows.len() >= max
-        {
-            truncated = true;
-            break;
-        }
         rows.push(row?);
     }
     drop(mapped);
-    Ok((columns, rows, truncated))
+    Ok((columns, rows))
 }
 
 /// 从唯一索引的 CREATE 声明中解析涉及的列名

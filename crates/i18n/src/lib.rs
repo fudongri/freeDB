@@ -1043,7 +1043,6 @@ fn en(key: &'static str) -> &'static str {
         "参数解析失败: {}" => "Failed to parse argument: {}",
         " - 副本" => " - copy",
         " - 副本 ({})" => " - copy ({})",
-        "结果超过 {} 行，已截断" => "Result truncated: more than {} rows",
         "慢日志文件超过 {} MB，请先切分后再分析" => "Slow log is larger than {} MB; split it before analyzing",
 
         // ── P0/P1 修复新增 ──

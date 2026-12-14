@@ -379,12 +379,6 @@ pub enum MongoValue {
     RegularExpression,
 }
 
-/// 交互式查询单次返回的最大行数。
-///
-/// 编辑器里的 `SELECT * FROM 大表` 可能把几百万行塞进内存；驱动在收集到这个
-/// 行数后停止保存并在 `QueryResult.message` 里说明。导出/预览走独立路径，不受限制。
-pub const MAX_QUERY_ROWS: usize = 20_000;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,

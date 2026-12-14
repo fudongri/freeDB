@@ -717,13 +717,7 @@ async fn exec_on_conn(conn: &mut Conn, execution: QueryExecution) -> AppResult<Q
 
     let columns = core_domain::unique_column_names(&raw_columns);
     let mut mapped: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
-    let mut truncated = false;
-    // 到达上限后继续把剩余行读完（保持连接协议状态干净），但不再保存
     while let Some(row) = result_set.next().await.map_err(map_mysql_error)? {
-        if mapped.len() >= core_domain::MAX_QUERY_ROWS {
-            truncated = true;
-            continue;
-        }
         let mut m = BTreeMap::new();
         for (i, col) in columns.iter().enumerate() {
             m.insert(
@@ -733,8 +727,7 @@ async fn exec_on_conn(conn: &mut Conn, execution: QueryExecution) -> AppResult<Q
         }
         mapped.push(m);
     }
-    let message = truncated
-        .then(|| tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS));
+    let message = None;
     Ok(QueryResult {
         columns,
         rows: mapped,

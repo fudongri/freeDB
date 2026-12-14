@@ -429,7 +429,7 @@ impl DatabaseDriver for PostgresDriver {
             limit
         );
         let client = pg_client(handle)?;
-        simple_query(client, &sql, None).await
+        simple_query(client, &sql).await
     }
 
     async fn execute_sql(
@@ -440,8 +440,7 @@ impl DatabaseDriver for PostgresDriver {
         ensure_database(handle, execution.database.as_deref())?;
         match handle {
             ConnectionHandle::Postgres { client, .. } => {
-                simple_query(client, execution.sql.trim(), Some(core_domain::MAX_QUERY_ROWS))
-                    .await
+                simple_query(client, execution.sql.trim()).await
             }
             _ => Err(AppError::Validation("expected postgres handle".into())),
         }
@@ -614,7 +613,7 @@ impl DatabaseDriver for PostgresDriver {
             quote_pg(&table.table)
         );
         let client = pg_client(handle)?;
-        simple_query(client, &sql, None).await
+        simple_query(client, &sql).await
     }
 
     async fn load_tables_summary(
@@ -807,13 +806,9 @@ fn pg_client(handle: &ConnectionHandle) -> AppResult<&Client> {
     }
 }
 
-async fn simple_query(
-    client: &Client,
-    sql: &str,
-    max_rows: Option<usize>,
-) -> AppResult<QueryResult> {
+async fn simple_query(client: &Client, sql: &str) -> AppResult<QueryResult> {
     let start = Instant::now();
-    // 流式逐条消费结果：不再先把整个结果集收进 Vec，max_rows 截断才真正省内存。
+    // 流式逐条消费结果，避免一次性分配整个结果集。
     let stream = client.simple_query_raw(sql).await.map_err(map_pg_error)?;
     // SimpleQueryStream 不是 Unpin，需要在栈上固定后才能调用 try_next。
     futures_util::pin_mut!(stream);
@@ -821,7 +816,6 @@ async fn simple_query(
     let mut rows: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
     let mut affected_rows = None;
     let mut message = None;
-    let mut truncated = false;
     let mut result_set_count = 0usize;
     while let Some(item) = stream.try_next().await.map_err(map_pg_error)? {
         match item {
@@ -834,13 +828,6 @@ async fn simple_query(
                 result_set_count += 1;
             }
             SimpleQueryMessage::Row(row) => {
-                if let Some(max) = max_rows
-                    && rows.len() >= max
-                {
-                    // 已截断仍继续读流，避免连接停在未读完的协议消息上。
-                    truncated = true;
-                    continue;
-                }
                 let mut mapped = BTreeMap::new();
                 for (i, col) in columns.iter().enumerate() {
                     mapped.insert(col.clone(), pg_cell(row.get(i)));
@@ -853,9 +840,6 @@ async fn simple_query(
             }
             _ => {}
         }
-    }
-    if truncated {
-        message = Some(tr!("结果超过 {} 行，已截断", core_domain::MAX_QUERY_ROWS).to_string());
     }
     // 多结果集只展示最后一个，追加提示避免用户误以为前几个结果集的数据丢了。
     if result_set_count > 1 {
