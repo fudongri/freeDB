@@ -9,6 +9,24 @@ use super::grid::*;
 use i18n::tr;
 
 impl DesktopApp {
+fn path_picker_row(ui: &mut egui::Ui, label: &str, value: &mut String, style: ButtonStyle) {
+    ui.label(RichText::new(label).color(ui.visuals().weak_text_color()));
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [300.0, 30.0],
+            TextEdit::singleline(value)
+                .margin(egui::Margin::symmetric(10, 4))
+                .vertical_align(egui::Align::Center),
+        );
+        if mini_button(ui, tr!("浏览..."), style).clicked()
+            && let Some(path) = rfd::FileDialog::new().pick_file()
+        {
+            *value = path.display().to_string();
+        }
+    });
+    ui.end_row();
+}
+
 pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
         if !self.is_connection_dialog_open {
             return;
@@ -21,6 +39,7 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
             tr!("新建连接")
         };
         let palette = MacDialogPalette::from(&self.theme.colors);
+        let browse_btn_style = mini_subtle_style(&self.theme.colors, self.theme.fonts.sm);
         egui::Window::new(if self.editing_connection_id.is_some() {
             tr!("编辑连接")
         } else {
@@ -31,224 +50,442 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
         .movable(false)
         .title_bar(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(580.0)
-        .min_width(580.0)
+        .fixed_size([660.0, 480.0])
         .frame(
             egui::Frame::new()
                 .fill(palette.window_bg)
                 .stroke(Stroke::new(1.0, palette.border))
                 .corner_radius(self.theme.colors.radius_xxl)
-                .inner_margin(egui::Margin::symmetric(22, 20)),
+                .inner_margin(egui::Margin { left: 22, right: 22, top: 14, bottom: 12 }),
         )
         .open(&mut open)
         .show(ctx, |ui| {
             ui.scope(|ui| {
                 apply_mac_dialog_style(ui, palette);
-                // 与 AI 设置弹窗一致：表单控件用更小的圆角
                 let small_radius = egui::CornerRadius::same(4);
                 ui.style_mut().visuals.widgets.inactive.corner_radius = small_radius;
                 ui.style_mut().visuals.widgets.hovered.corner_radius = small_radius;
                 ui.style_mut().visuals.widgets.active.corner_radius = small_radius;
                 ui.style_mut().visuals.widgets.open.corner_radius = small_radius;
-                ui.set_width(580.0);
-                ui.spacing_mut().item_spacing = egui::vec2(14.0, 12.0);
+                ui.set_width(620.0);
+                // 固定内容最小高度，切换基础/高级配置时弹窗高度不跳动
+                ui.set_min_height(458.0);
+                ui.spacing_mut().item_spacing = egui::vec2(14.0, 10.0);
 
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(title).size(self.theme.fonts.heading).strong().color(palette.title));
                     ui.add_space(14.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if mini_button(ui, tr!("关闭"), mini_hide_style(&self.theme.colors, self.theme.fonts.sm))
-                            .clicked()
-                        {
+                        if mini_button(ui, tr!("关闭"), mini_hide_style(&self.theme.colors, self.theme.fonts.sm)).clicked() {
                             should_close = true;
                         }
                     });
                 });
-                ui.add_space(10.0);
+                ui.add_space(4.0);
+
+                // 基础 / 高级配置切换
+                ui.horizontal(|ui| {
+                    if segment_button(ui, tr!("基础配置"), !self.connection_form.advanced_tab).clicked() {
+                        self.connection_form.advanced_tab = false;
+                    }
+                    if segment_button(ui, tr!("高级配置"), self.connection_form.advanced_tab).clicked() {
+                        self.connection_form.advanced_tab = true;
+                    }
+                });
+                ui.add_space(4.0);
 
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(18, 16))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
+                        // 内容区固定高度，避免切换选项卡时底部按钮上下移动
+                        ui.set_min_height(276.0);
                         let prev_inactive = ui.style().visuals.widgets.inactive.bg_stroke;
                         let prev_non_bg = ui.style().visuals.widgets.noninteractive.bg_fill;
                         let prev_non_stroke = ui.style().visuals.widgets.noninteractive.bg_stroke;
                         ui.style_mut().visuals.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
                         ui.style_mut().visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
-                        egui::Grid::new("connection-form-grid")
-                            .num_columns(2)
-                            .spacing([16.0, 18.0])
-                            .min_col_width(108.0)
-                            .show(ui, |ui| {
-                                form_grid_row(ui, tr!("数据库"), |ui| {
-                                    let kind_label = match self.connection_form.kind {
-                                        DatabaseKind::MySql => "MySQL",
-                                        DatabaseKind::Postgres => "PostgreSQL",
-                                        DatabaseKind::MongoDb => "MongoDB",
-                                        DatabaseKind::Sqlite => "SQLite",
-                                    };
-                                    let kind_items = [
-                                        ("MySQL", matches!(self.connection_form.kind, DatabaseKind::MySql)),
-                                        ("PostgreSQL", matches!(self.connection_form.kind, DatabaseKind::Postgres)),
-                                        ("MongoDB", matches!(self.connection_form.kind, DatabaseKind::MongoDb)),
-                                        ("SQLite", matches!(self.connection_form.kind, DatabaseKind::Sqlite)),
-                                    ];
-                                    if let Some(sel) = toolbar_dropdown_sized(
-                                        ui,
-                                        egui::Id::new("connection-db-kind"),
-                                        kind_label,
-                                        380.0,
-                                        &kind_items,
-                                        30.0,
-                                        4.0,
-                                    ) {
-                                        match sel {
-                                            0 => {
-                                                self.connection_form.kind = DatabaseKind::MySql;
-                                                self.connection_form.port = "3306".into();
-                                                self.connection_form.direct_connection = false;
-                                            }
-                                            1 => {
-                                                self.connection_form.kind = DatabaseKind::Postgres;
-                                                self.connection_form.port = "5432".into();
-                                                self.connection_form.direct_connection = false;
-                                            }
-                                            3 => {
-                                                self.connection_form.kind = DatabaseKind::Sqlite;
-                                                self.connection_form.port = "0".into();
-                                                self.connection_form.direct_connection = false;
-                                            }
-                                            _ => {
-                                                self.connection_form.kind = DatabaseKind::MongoDb;
-                                                self.connection_form.port = "27017".into();
-                                                self.connection_form.direct_connection = true;
-                                            }
-                                        }
-                                    }
-                                });
-                                if self.connection_form.kind == DatabaseKind::Sqlite {
-                                    form_grid_row(ui, tr!("文件路径"), |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add_sized(
-                                                [280.0, 30.0],
-                                                TextEdit::singleline(&mut self.connection_form.file_path).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
-                                            );
-                                            if mini_button(ui, tr!("浏览..."), mini_subtle_style(&self.theme.colors, self.theme.fonts.sm)).clicked() {
-                                                if let Some(path) = rfd::FileDialog::new()
-                                                    .add_filter("SQLite", &["db", "sqlite", "sqlite3"])
-                                                    .pick_file()
-                                                {
-                                                    self.connection_form.file_path = path.display().to_string();
-                                                }
-                                            }
-                                            let new_db_btn = mini_button(ui, tr!("新建空库"), mini_subtle_style(&self.theme.colors, self.theme.fonts.sm));
-                                            if new_db_btn
-                                                .on_hover_text(tr!("新建空库：选择保存位置即可创建新的 SQLite 数据库文件"))
-                                                .clicked()
-                                            {
-                                                if let Some(path) = rfd::FileDialog::new()
-                                                    .add_filter("SQLite", &["db", "sqlite", "sqlite3"])
-                                                    .set_file_name("new.db")
-                                                    .save_file()
-                                                {
-                                                    self.connection_form.file_path = path.display().to_string();
-                                                }
-                                            }
-                                        });
-                                    });
-                                }
-                                form_row(ui, tr!("名称"), &mut self.connection_form.name);
-                                if self.connection_form.kind != DatabaseKind::Sqlite {
-                                    form_row(ui, tr!("主机"), &mut self.connection_form.host);
-                                    form_row(ui, tr!("端口"), &mut self.connection_form.port);
-                                    form_row(ui, tr!("用户名"), &mut self.connection_form.username);
-                                    form_grid_row(ui, tr!("密码"), |ui| {
-                                        ui.add_sized(
-                                            [380.0, 30.0],
-                                            TextEdit::singleline(&mut self.connection_form.password).password(true).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
-                                        );
-                                    });
-                                    match self.connection_form.kind {
-                                        DatabaseKind::Postgres => {
-                                            form_grid_row(ui, tr!("默认数据库"), |ui| {
-                                                ui.add_sized(
-                                                    [380.0, 30.0],
-                                                    TextEdit::singleline(&mut self.connection_form.default_database).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
-                                                );
-                                            });
-                                        }
-                                        DatabaseKind::MongoDb => {
-                                            form_grid_row(ui, tr!("验证数据库"), |ui| {
-                                                ui.add_sized(
-                                                    [380.0, 30.0],
-                                                    TextEdit::singleline(&mut self.connection_form.default_database).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
-                                                );
-                                            });
-                                        }
-                                        _ => {}
-                                    }
-                                    form_grid_row(ui, "SSL", |ui| {
-                                        let ssl_label = match self.connection_form.ssl_mode {
-                                            SslMode::Disable => "Disable",
-                                            SslMode::Prefer => "Prefer",
-                                            SslMode::Require => "Require",
+
+                        if !self.connection_form.advanced_tab {
+                            // ── 基础配置 ──
+                            egui::Grid::new("connection-form-grid")
+                                .num_columns(2)
+                                .spacing([16.0, 8.0])
+                                .min_col_width(108.0)
+                                .show(ui, |ui| {
+                                    form_grid_row(ui, tr!("数据库"), |ui| {
+                                        let kind_label = match self.connection_form.kind {
+                                            DatabaseKind::MySql => "MySQL",
+                                            DatabaseKind::Postgres => "PostgreSQL",
+                                            DatabaseKind::MongoDb => "MongoDB",
+                                            DatabaseKind::Sqlite => "SQLite",
                                         };
-                                        let ssl_items = [
-                                            ("Disable", self.connection_form.ssl_mode == SslMode::Disable),
-                                            ("Prefer", self.connection_form.ssl_mode == SslMode::Prefer),
-                                            ("Require", self.connection_form.ssl_mode == SslMode::Require),
+                                        let kind_items = [
+                                            ("MySQL", matches!(self.connection_form.kind, DatabaseKind::MySql)),
+                                            ("PostgreSQL", matches!(self.connection_form.kind, DatabaseKind::Postgres)),
+                                            ("MongoDB", matches!(self.connection_form.kind, DatabaseKind::MongoDb)),
+                                            ("SQLite", matches!(self.connection_form.kind, DatabaseKind::Sqlite)),
                                         ];
                                         if let Some(sel) = toolbar_dropdown_sized(
                                             ui,
-                                            egui::Id::new("connection-ssl-mode"),
-                                            ssl_label,
+                                            egui::Id::new("connection-db-kind"),
+                                            kind_label,
                                             380.0,
-                                            &ssl_items,
+                                            &kind_items,
                                             30.0,
                                             4.0,
                                         ) {
-                                            self.connection_form.ssl_mode = match sel {
-                                                0 => SslMode::Disable,
-                                                1 => SslMode::Prefer,
-                                                _ => SslMode::Require,
-                                            };
+                                            match sel {
+                                                0 => {
+                                                    self.connection_form.kind = DatabaseKind::MySql;
+                                                    self.connection_form.port = "3306".into();
+                                                    self.connection_form.direct_connection = false;
+                                                }
+                                                1 => {
+                                                    self.connection_form.kind = DatabaseKind::Postgres;
+                                                    self.connection_form.port = "5432".into();
+                                                    self.connection_form.direct_connection = false;
+                                                }
+                                                3 => {
+                                                    self.connection_form.kind = DatabaseKind::Sqlite;
+                                                    self.connection_form.port = "0".into();
+                                                    self.connection_form.direct_connection = false;
+                                                }
+                                                _ => {
+                                                    self.connection_form.kind = DatabaseKind::MongoDb;
+                                                    self.connection_form.port = "27017".into();
+                                                    self.connection_form.direct_connection = true;
+                                                }
+                                            }
                                         }
                                     });
+                                    if self.connection_form.kind == DatabaseKind::Sqlite {
+                                        form_grid_row(ui, tr!("文件路径"), |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [280.0, 30.0],
+                                                    TextEdit::singleline(&mut self.connection_form.file_path).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
+                                                );
+                                                if mini_button(ui, tr!("浏览..."), mini_subtle_style(&self.theme.colors, self.theme.fonts.sm)).clicked() {
+                                                    if let Some(path) = rfd::FileDialog::new()
+                                                        .add_filter("SQLite", &["db", "sqlite", "sqlite3"])
+                                                        .pick_file()
+                                                    {
+                                                        self.connection_form.file_path = path.display().to_string();
+                                                    }
+                                                }
+                                                let new_db_btn = mini_button(ui, tr!("新建空库"), mini_subtle_style(&self.theme.colors, self.theme.fonts.sm));
+                                                if new_db_btn
+                                                    .on_hover_text(tr!("新建空库：选择保存位置即可创建新的 SQLite 数据库文件"))
+                                                    .clicked()
+                                                {
+                                                    if let Some(path) = rfd::FileDialog::new()
+                                                        .add_filter("SQLite", &["db", "sqlite", "sqlite3"])
+                                                        .set_file_name("new.db")
+                                                        .save_file()
+                                                    {
+                                                        self.connection_form.file_path = path.display().to_string();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    }
+                                    form_row(ui, tr!("名称"), &mut self.connection_form.name);
+                                    if self.connection_form.kind != DatabaseKind::Sqlite {
+                                        form_row(ui, tr!("主机"), &mut self.connection_form.host);
+                                        form_row(ui, tr!("端口"), &mut self.connection_form.port);
+                                        form_row(ui, tr!("用户名"), &mut self.connection_form.username);
+                                        form_grid_row(ui, tr!("密码"), |ui| {
+                                            ui.add_sized(
+                                                [380.0, 30.0],
+                                                TextEdit::singleline(&mut self.connection_form.password).password(true).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
+                                            );
+                                        });
+                                        match self.connection_form.kind {
+                                            DatabaseKind::Postgres => {
+                                                form_grid_row(ui, tr!("默认数据库"), |ui| {
+                                                    ui.add_sized(
+                                                        [380.0, 30.0],
+                                                        TextEdit::singleline(&mut self.connection_form.default_database).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
+                                                    );
+                                                });
+                                            }
+                                            DatabaseKind::MongoDb => {
+                                                form_grid_row(ui, tr!("验证数据库"), |ui| {
+                                                    ui.add_sized(
+                                                        [380.0, 30.0],
+                                                        TextEdit::singleline(&mut self.connection_form.default_database).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
+                                                    );
+                                                });
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if self.connection_form.kind != DatabaseKind::Sqlite {
+                                    ui.checkbox(&mut self.connection_form.save_password, tr!("保存密码"));
+                                }
+                                if self.connection_form.kind == DatabaseKind::MongoDb {
+                                    ui.add_space(16.0);
+                                    ui.checkbox(&mut self.connection_form.direct_connection, tr!("直接连接"));
                                 }
                             });
+                        } else {
+                            // ── 高级配置：按类别分子页，避免字段混排 ──
+                            if self.connection_form.kind == DatabaseKind::Sqlite {
+                                ui.add_space(120.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new(tr!("SQLite 为本地文件数据库，无需高级网络配置")).color(palette.subtitle));
+                                });
+                            } else {
+                                if self.connection_form.advanced_section == 3
+                                    && self.connection_form.kind != DatabaseKind::MongoDb
+                                {
+                                    self.connection_form.advanced_section = 0;
+                                }
+                                ui.horizontal(|ui| {
+                                    if segment_button(ui, "TLS", self.connection_form.advanced_section == 0).clicked() {
+                                        self.connection_form.advanced_section = 0;
+                                    }
+                                    if segment_button(ui, tr!("SSH 隧道"), self.connection_form.advanced_section == 1).clicked() {
+                                        self.connection_form.advanced_section = 1;
+                                    }
+                                    if segment_button(ui, tr!("代理"), self.connection_form.advanced_section == 2).clicked() {
+                                        self.connection_form.advanced_section = 2;
+                                    }
+                                    if self.connection_form.kind == DatabaseKind::MongoDb
+                                        && segment_button(ui, "MongoDB", self.connection_form.advanced_section == 3).clicked()
+                                    {
+                                        self.connection_form.advanced_section = 3;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                let section = self.connection_form.advanced_section;
+                                let form = &mut self.connection_form;
+                                match section {
+                                    0 => {
+                                        egui::Grid::new("advanced-tls-grid")
+                                            .num_columns(2)
+                                            .spacing([16.0, 8.0])
+                                            .min_col_width(108.0)
+                                            .show(ui, |ui| {
+                                                form_grid_row(ui, "TLS", |ui| {
+                                                    let ssl_label = match form.ssl_mode {
+                                                        SslMode::Disable => tr!("禁用"),
+                                                        SslMode::Prefer => tr!("优先"),
+                                                        SslMode::Require => tr!("必须"),
+                                                        SslMode::VerifyCa => tr!("验证 CA"),
+                                                        SslMode::VerifyFull => tr!("完全验证"),
+                                                    };
+                                                    let ssl_items = [
+                                                        (tr!("禁用"), form.ssl_mode == SslMode::Disable),
+                                                        (tr!("优先"), form.ssl_mode == SslMode::Prefer),
+                                                        (tr!("必须"), form.ssl_mode == SslMode::Require),
+                                                        (tr!("验证 CA"), form.ssl_mode == SslMode::VerifyCa),
+                                                        (tr!("完全验证"), form.ssl_mode == SslMode::VerifyFull),
+                                                    ];
+                                                    if let Some(sel) = toolbar_dropdown_sized(
+                                                        ui,
+                                                        egui::Id::new("connection-ssl-mode"),
+                                                        ssl_label,
+                                                        380.0,
+                                                        &ssl_items,
+                                                        30.0,
+                                                        4.0,
+                                                    ) {
+                                                        form.ssl_mode = match sel {
+                                                            0 => SslMode::Disable,
+                                                            1 => SslMode::Prefer,
+                                                            2 => SslMode::Require,
+                                                            3 => SslMode::VerifyCa,
+                                                            _ => SslMode::VerifyFull,
+                                                        };
+                                                    }
+                                                });
+                                                if form.ssl_mode != SslMode::Disable {
+                                                    Self::path_picker_row(ui, tr!("CA 证书路径"), &mut form.ssl_ca_cert, browse_btn_style);
+                                                    if form.kind == DatabaseKind::MongoDb {
+                                                        Self::path_picker_row(ui, tr!("客户端证书/私钥（PEM）"), &mut form.ssl_client_cert, browse_btn_style);
+                                                    } else {
+                                                        Self::path_picker_row(ui, tr!("客户端证书路径"), &mut form.ssl_client_cert, browse_btn_style);
+                                                        Self::path_picker_row(ui, tr!("客户端私钥路径"), &mut form.ssl_client_key, browse_btn_style);
+                                                    }
+                                                }
+                                            });
+                                    }
+                                    1 => {
+                                        ui.checkbox(&mut form.ssh_tunnel_enabled, tr!("使用 SSH 隧道"));
+                                        if form.ssh_tunnel_enabled {
+                                            egui::Grid::new("advanced-ssh-grid")
+                                                .num_columns(2)
+                                                .spacing([16.0, 8.0])
+                                                .min_col_width(108.0)
+                                                .show(ui, |ui| {
+                                                    form_row(ui, tr!("SSH 主机"), &mut form.ssh_host);
+                                                    form_row(ui, tr!("SSH 端口"), &mut form.ssh_port);
+                                                    form_row(ui, tr!("SSH 用户名"), &mut form.ssh_username);
+                                                    form_grid_row(ui, tr!("SSH 认证方式"), |ui| {
+                                                        let current = form.ssh_auth_method;
+                                                        let label = match current {
+                                                            SshAuthMethod::Password => tr!("密码"),
+                                                            SshAuthMethod::PrivateKey => tr!("私钥"),
+                                                            SshAuthMethod::Agent => tr!("SSH Agent"),
+                                                        };
+                                                        let items = [
+                                                            (tr!("密码"), current == SshAuthMethod::Password),
+                                                            (tr!("私钥"), current == SshAuthMethod::PrivateKey),
+                                                            (tr!("SSH Agent"), current == SshAuthMethod::Agent),
+                                                        ];
+                                                        if let Some(sel) = toolbar_dropdown_sized(
+                                                            ui,
+                                                            egui::Id::new("connection-ssh-auth"),
+                                                            label,
+                                                            380.0,
+                                                            &items,
+                                                            30.0,
+                                                            4.0,
+                                                        ) {
+                                                            form.ssh_auth_method = match sel {
+                                                                0 => SshAuthMethod::Password,
+                                                                1 => SshAuthMethod::PrivateKey,
+                                                                _ => SshAuthMethod::Agent,
+                                                            };
+                                                        }
+                                                    });
+                                                    match form.ssh_auth_method {
+                                                        SshAuthMethod::Password => {
+                                                            form_grid_row(ui, tr!("SSH 密码"), |ui| {
+                                                                ui.add_sized(
+                                                                    [380.0, 30.0],
+                                                                    TextEdit::singleline(&mut form.ssh_password).password(true).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
+                                                                );
+                                                            });
+                                                        }
+                                                        SshAuthMethod::PrivateKey => {
+                                                            Self::path_picker_row(ui, tr!("私钥文件"), &mut form.ssh_private_key_path, browse_btn_style);
+                                                            form_grid_row(ui, tr!("私钥密码"), |ui| {
+                                                                ui.add_sized(
+                                                                    [380.0, 30.0],
+                                                                    TextEdit::singleline(&mut form.ssh_passphrase).password(true).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
+                                                                );
+                                                            });
+                                                        }
+                                                        SshAuthMethod::Agent => {
+                                                            ui.label(RichText::new(tr!("使用 SSH_AUTH_SOCK / Pageant 中的密钥")).color(palette.subtitle));
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                });
+                                        } else {
+                                            ui.label(RichText::new(tr!("勾选后通过 SSH 跳板机连接数据库")).color(palette.subtitle));
+                                        }
+                                        if form.ssh_tunnel_enabled && form.proxy_enabled {
+                                            ui.small(RichText::new(tr!("SSH 隧道优先于代理")).color(palette.subtitle));
+                                        }
+                                    }
+                                    2 => {
+                                        ui.checkbox(&mut form.proxy_enabled, tr!("使用代理"));
+                                        if form.proxy_enabled {
+                                            egui::Grid::new("advanced-proxy-grid")
+                                                .num_columns(2)
+                                                .spacing([16.0, 8.0])
+                                                .min_col_width(108.0)
+                                                .show(ui, |ui| {
+                                                    form_grid_row(ui, tr!("代理类型"), |ui| {
+                                                        let current = form.proxy_type;
+                                                        let label = match current {
+                                                            ProxyType::Socks5 => "SOCKS5",
+                                                            ProxyType::Http => "HTTP",
+                                                        };
+                                                        let items = [
+                                                            ("SOCKS5", current == ProxyType::Socks5),
+                                                            ("HTTP", current == ProxyType::Http),
+                                                        ];
+                                                        if let Some(sel) = toolbar_dropdown_sized(
+                                                            ui,
+                                                            egui::Id::new("connection-proxy-type"),
+                                                            label,
+                                                            380.0,
+                                                            &items,
+                                                            30.0,
+                                                            4.0,
+                                                        ) {
+                                                            form.proxy_type = if sel == 0 { ProxyType::Socks5 } else { ProxyType::Http };
+                                                        }
+                                                    });
+                                                    form_row(ui, tr!("代理主机"), &mut form.proxy_host);
+                                                    form_row(ui, tr!("代理端口"), &mut form.proxy_port);
+                                                    form_row(ui, tr!("代理用户名"), &mut form.proxy_username);
+                                                    form_grid_row(ui, tr!("代理密码"), |ui| {
+                                                        ui.add_sized(
+                                                            [380.0, 30.0],
+                                                            TextEdit::singleline(&mut form.proxy_password).password(true).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center),
+                                                        );
+                                                    });
+                                                });
+                                        } else {
+                                            ui.label(RichText::new(tr!("勾选后通过 SOCKS5 / HTTP 代理连接数据库")).color(palette.subtitle));
+                                        }
+                                        if form.ssh_tunnel_enabled && form.proxy_enabled {
+                                            ui.small(RichText::new(tr!("SSH 隧道优先于代理")).color(palette.subtitle));
+                                        }
+                                    }
+                                    _ => {
+                                        egui::Grid::new("advanced-mongo-grid")
+                                            .num_columns(2)
+                                            .spacing([16.0, 8.0])
+                                            .min_col_width(108.0)
+                                            .show(ui, |ui| {
+                                                form_row(ui, tr!("认证数据库"), &mut form.mongo_auth_source);
+                                                form_grid_row(ui, tr!("读取偏好"), |ui| {
+                                                    let items: Vec<(&str, bool)> = [
+                                                        (tr!("默认"), ""),
+                                                        ("Primary", "primary"),
+                                                        ("PrimaryPreferred", "primarypreferred"),
+                                                        ("Secondary", "secondary"),
+                                                        ("SecondaryPreferred", "secondarypreferred"),
+                                                        ("Nearest", "nearest"),
+                                                    ]
+                                                    .iter()
+                                                    .map(|(label, value)| (*label, form.mongo_read_preference.eq_ignore_ascii_case(value)))
+                                                    .collect();
+                                                    let current_label = items
+                                                        .iter()
+                                                        .find(|(_, selected)| *selected)
+                                                        .map(|(label, _)| *label)
+                                                        .unwrap_or_else(|| tr!("默认"));
+                                                    if let Some(sel) = toolbar_dropdown_sized(
+                                                        ui,
+                                                        egui::Id::new("connection-mongo-read-pref"),
+                                                        current_label,
+                                                        380.0,
+                                                        &items,
+                                                        30.0,
+                                                        4.0,
+                                                    ) {
+                                                        form.mongo_read_preference =
+                                                            ["", "primary", "primarypreferred", "secondary", "secondarypreferred", "nearest"][sel].to_string();
+                                                    }
+                                                });
+                                                form_row(ui, tr!("副本集名称"), &mut form.replica_set);
+                                                form_row(ui, tr!("自定义 URI"), &mut form.connection_uri);
+                                            });
+                                        ui.add_space(4.0);
+                                        ui.small(
+                                            RichText::new(tr!("填写 URI 后将忽略主机/端口/用户等字段，可直接粘贴 mongodb+srv:// 连接字符串"))
+                                                .color(palette.subtitle),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         ui.style_mut().visuals.widgets.inactive.bg_stroke = prev_inactive;
                         ui.style_mut().visuals.widgets.noninteractive.bg_fill = prev_non_bg;
                         ui.style_mut().visuals.widgets.noninteractive.bg_stroke = prev_non_stroke;
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if self.connection_form.kind != DatabaseKind::Sqlite {
-                                ui.checkbox(&mut self.connection_form.save_password, tr!("保存密码"));
-                            }
-                            if self.connection_form.kind == DatabaseKind::MongoDb {
-                                ui.add_space(16.0);
-                                ui.checkbox(&mut self.connection_form.direct_connection, tr!("直接连接"));
-                            }
-                        });
-
-                        if self.connection_form.kind == DatabaseKind::MongoDb {
-                            ui.add_space(6.0);
-                            egui::Grid::new("mongo-replica-grid")
-                                .num_columns(2)
-                                .spacing([16.0, 18.0])
-                                .min_col_width(108.0)
-                                .show(ui, |ui| {
-                                    form_row(ui, tr!("副本集名称"), &mut self.connection_form.replica_set);
-                                    form_row(ui, tr!("自定义 URI"), &mut self.connection_form.connection_uri);
-                                });
-                            ui.add_space(4.0);
-                            ui.small(
-                                RichText::new(tr!("填写 URI 后将忽略主机/端口/用户等字段，可直接粘贴 mongodb+srv:// 连接字符串"))
-                                    .color(palette.subtitle),
-                            );
-                        }
                     });
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
                 if let Some(rx) = self.pending_test_connection.take() {
                     match rx.try_recv() {
                         Ok(result) => {
@@ -265,13 +502,12 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
                 }
                 if let Some((success, msg)) = &self.connection_test_result {
                     let ui_palette = MacUiPalette::from(&self.theme);
-                    let color = if *success {
-                        ui_palette.success
-                    } else {
-                        ui_palette.danger
-                    };
+                    let color = if *success { ui_palette.success } else { ui_palette.danger };
                     ui.label(RichText::new(msg).color(color).size(self.theme.fonts.base));
                 }
+                let bottom_reserved = 36.0;
+                let push = (ui.available_height() - bottom_reserved).max(0.0);
+                ui.add_space(push);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if mini_button(ui, tr!("保存连接"), mini_primary_style(&self.theme.colors, self.theme.fonts.sm)).clicked() {
@@ -291,9 +527,6 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
             self.pending_test_connection = None;
         }
     }
-
-
-
 
     pub(super) fn render_delete_confirm_dialog(&mut self, ctx: &egui::Context) {
         let saved_query_pending = self.pending_saved_query_delete.clone();

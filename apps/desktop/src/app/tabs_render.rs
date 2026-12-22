@@ -1690,7 +1690,7 @@ pub(super) fn render_query_tab(
                                                 for (row_idx, msg) in tab.ai_conversation.iter().enumerate() {
                                                     let _is_user = matches!(msg.role, AiRole::User);
                                                     let (prefix, prefix_color) = match msg.role {
-                                                        AiRole::User => ("You", chrome.accent_button_text),
+                                                        AiRole::User => (tr!("你"), chrome.accent_button_text),
                                                         AiRole::Assistant => ("AI", chrome.weak_text),
                                                     };
                                                     let bg_color = if row_idx % 2 == 1 { chrome.table_alt_bg } else { Color32::TRANSPARENT };

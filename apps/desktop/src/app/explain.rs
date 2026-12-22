@@ -1,4 +1,4 @@
-//! EXPLAIN 执行计划解析与树形渲染（MySQL / PostgreSQL）。
+//! EXPLAIN 执行计划解析与树形渲染（MySQL / PostgreSQL / SQLite）。
 //!
 //! 从 app/mod.rs 拆出；`ExplainNode` / `ExplainViewMode` 供标签页状态使用。
 
@@ -28,7 +28,7 @@ pub(super) fn parse_explain_result(result: &QueryResult, kind: DatabaseKind) -> 
         DatabaseKind::Postgres => parse_explain_postgres(result),
         DatabaseKind::MySql => parse_explain_mysql(result),
         DatabaseKind::MongoDb => Vec::new(),
-        DatabaseKind::Sqlite => Vec::new(),
+        DatabaseKind::Sqlite => parse_explain_sqlite(result),
     }
 }
 
@@ -54,13 +54,13 @@ pub(super) fn parse_explain_postgres(result: &QueryResult) -> Vec<ExplainNode> {
 }
 
 pub(super) fn parse_pg_plan_node(node: &serde_json::Value) -> ExplainNode {
-    let operation = node.get("Node Type").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
+    let operation = node.get("Node Type").and_then(|v| v.as_str()).unwrap_or(tr!("未知")).to_string();
     let mut detail_parts = Vec::new();
     if let Some(rel) = node.get("Relation Name").and_then(|v| v.as_str()) {
-        detail_parts.push(format!("on {}", rel));
+        detail_parts.push(tr!("在 {} 上", rel));
     }
     if let Some(idx) = node.get("Index Name").and_then(|v| v.as_str()) {
-        detail_parts.push(format!("using {}", idx));
+        detail_parts.push(tr!("使用 {}", idx));
     }
     if let Some(alias) = node.get("Alias").and_then(|v| v.as_str()) {
         if !detail_parts.is_empty() {
@@ -91,6 +91,62 @@ pub(super) fn parse_pg_plan_node(node: &serde_json::Value) -> ExplainNode {
 }
 
 pub(super) fn parse_explain_mysql(result: &QueryResult) -> Vec<ExplainNode> {
+    // 普通表格形式 EXPLAIN（id/select_type/table/type/key/rows/Extra...）
+    if result
+        .columns
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("select_type"))
+        || result.columns.iter().any(|c| c.eq_ignore_ascii_case("table"))
+    {
+        let cell = |row: &BTreeMap<String, QueryCellValue>, name: &str| -> String {
+            result
+                .columns
+                .iter()
+                .find(|c| c.eq_ignore_ascii_case(name))
+                .and_then(|c| row.get(c))
+                .and_then(|v| v.as_text())
+                .unwrap_or("")
+                .to_string()
+        };
+        return result
+            .rows
+            .iter()
+            .map(|row| {
+                let select_type = cell(row, "select_type");
+                let table = cell(row, "table");
+                let access_type = cell(row, "type");
+                let key = cell(row, "key");
+                let possible_keys = cell(row, "possible_keys");
+                let rows = cell(row, "rows");
+                let filtered = cell(row, "filtered");
+                let extra = cell(row, "Extra");
+                let operation = if table.is_empty() {
+                    if select_type.is_empty() { "EXPLAIN".to_string() } else { select_type.clone() }
+                } else if access_type.is_empty() {
+                    table.clone()
+                } else {
+                    format!("{table} ({access_type})")
+                };
+                let mut details: Vec<String> = Vec::new();
+                if !select_type.is_empty() { details.push(format!("select_type={select_type}")); }
+                if !key.is_empty() { details.push(format!("key={key}")); }
+                if !possible_keys.is_empty() { details.push(format!("possible_keys={possible_keys}")); }
+                if !filtered.is_empty() { details.push(format!("filtered={filtered}")); }
+                if !extra.is_empty() { details.push(extra.clone()); }
+                ExplainNode {
+                    operation,
+                    detail: details.join(" · "),
+                    cost: None,
+                    rows: (!rows.is_empty()).then_some(rows),
+                    width: None,
+                    actual_time: None,
+                    actual_rows: None,
+                    actual_loops: None,
+                    children: Vec::new(),
+                }
+            })
+            .collect();
+    }
     // MySQL EXPLAIN TREE format: single column "EXPLAIN" with indented lines
     let Some(first_col) = result.columns.first().cloned() else { return vec![] };
     let lines: Vec<String> = result.rows.iter()
@@ -133,6 +189,81 @@ pub(super) fn parse_explain_mysql(result: &QueryResult) -> Vec<ExplainNode> {
 
     // Build tree from flat depth list
     build_tree_from_depth_list(&all_nodes)
+}
+
+pub(super) fn parse_explain_sqlite(result: &QueryResult) -> Vec<ExplainNode> {
+    if !result.columns.iter().any(|c| c.eq_ignore_ascii_case("detail")) {
+        return vec![];
+    }
+    let cell = |row: &BTreeMap<String, QueryCellValue>, name: &str| -> Option<String> {
+        result
+            .columns
+            .iter()
+            .find(|c| c.eq_ignore_ascii_case(name))
+            .and_then(|c| row.get(c))
+            .and_then(|v| v.as_text())
+            .map(|text| text.to_string())
+    };
+    let mut nodes: Vec<(Option<i64>, Option<i64>, ExplainNode)> = Vec::new();
+    for row in &result.rows {
+        let detail = cell(row, "detail").unwrap_or_default();
+        let id = cell(row, "id").and_then(|v| v.trim().parse::<i64>().ok());
+        let parent = cell(row, "parent").and_then(|v| v.trim().parse::<i64>().ok());
+        nodes.push((
+            id,
+            parent,
+            ExplainNode {
+                operation: detail,
+                detail: String::new(),
+                cost: None,
+                rows: None,
+                width: None,
+                actual_time: None,
+                actual_rows: None,
+                actual_loops: None,
+                children: Vec::new(),
+            },
+        ));
+    }
+    let mut id_to_index: HashMap<i64, usize> = HashMap::new();
+    for (index, (id, _, _)) in nodes.iter().enumerate() {
+        if let Some(id) = id {
+            id_to_index.insert(*id, index);
+        }
+    }
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut roots: Vec<usize> = Vec::new();
+    for (index, (_, parent, _)) in nodes.iter().enumerate() {
+        if let Some(parent_id) = parent
+            && let Some(&parent_index) = id_to_index.get(parent_id)
+            && parent_index != index
+        {
+            children_of[parent_index].push(index);
+            continue;
+        }
+        roots.push(index);
+    }
+    fn build_sqlite_node(
+        index: usize,
+        nodes: &[(Option<i64>, Option<i64>, ExplainNode)],
+        children_of: &[Vec<usize>],
+        visiting: &mut [bool],
+    ) -> ExplainNode {
+        let mut node = nodes[index].2.clone();
+        visiting[index] = true;
+        for &child in &children_of[index] {
+            if !visiting[child] {
+                node.children.push(build_sqlite_node(child, nodes, children_of, visiting));
+            }
+        }
+        visiting[index] = false;
+        node
+    }
+    let mut visiting = vec![false; nodes.len()];
+    roots
+        .into_iter()
+        .map(|index| build_sqlite_node(index, &nodes, &children_of, &mut visiting))
+        .collect()
 }
 
 pub(super) fn extract_stat(text: &str, key: &str) -> Option<String> {
@@ -230,13 +361,13 @@ pub(super) fn render_explain_node(ui: &mut egui::Ui, node: &ExplainNode, depth: 
 pub(super) fn render_explain_stats(ui: &mut egui::Ui, node: &ExplainNode) {
     let weak = ui.style().visuals.weak_text_color();
     if let Some(ref time) = node.actual_time {
-        ui.label(RichText::new(format!("time: {}ms", time)).small().color(weak));
+        ui.label(RichText::new(format!("{}: {}ms", tr!("耗时"), time)).small().color(weak));
     }
     if let Some(ref rows) = node.actual_rows {
-        ui.label(RichText::new(format!("rows: {}", rows)).small().color(weak));
+        ui.label(RichText::new(format!("{}: {}", tr!("行"), rows)).small().color(weak));
     }
     if let Some(ref cost) = node.cost {
-        ui.label(RichText::new(format!("cost: {}", cost)).small().color(weak));
+        ui.label(RichText::new(format!("{}: {}", tr!("代价"), cost)).small().color(weak));
     }
 }
 
@@ -248,7 +379,7 @@ pub(super) fn render_explain_stats_row(ui: &mut egui::Ui, node: &ExplainNode) {
             ui.label(RichText::new(format!("⏱ {}ms", time)).small().color(weak));
         }
         if let Some(ref rows) = node.actual_rows {
-            ui.label(RichText::new(format!("→ {} rows", rows)).small().color(weak));
+            ui.label(RichText::new(format!("→ {} {}", rows, tr!("行"))).small().color(weak));
         }
         if let Some(ref loops) = node.actual_loops {
             if loops != "1" {
@@ -256,10 +387,65 @@ pub(super) fn render_explain_stats_row(ui: &mut egui::Ui, node: &ExplainNode) {
             }
         }
         if let Some(ref cost) = node.cost {
-            ui.label(RichText::new(format!("cost: {}", cost)).small().color(weak));
+            ui.label(RichText::new(format!("{}: {}", tr!("代价"), cost)).small().color(weak));
         }
         if let Some(ref width) = node.width {
-            ui.label(RichText::new(format!("w: {}", width)).small().color(weak));
+            ui.label(RichText::new(format!("{}: {}", tr!("宽度"), width)).small().color(weak));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_domain::{QueryCellValue, QueryResult};
+    use std::collections::BTreeMap;
+
+    fn make_result(columns: &[&str], rows: &[&[&str]]) -> QueryResult {
+        let mut result = QueryResult::empty("");
+        result.message = None;
+        result.columns = columns.iter().map(|c| c.to_string()).collect();
+        result.rows = rows
+            .iter()
+            .map(|values| {
+                let mut row = BTreeMap::new();
+                for (column, value) in columns.iter().zip(values.iter()) {
+                    row.insert((*column).to_string(), QueryCellValue::Text((*value).to_string()));
+                }
+                row
+            })
+            .collect();
+        result
+    }
+
+    #[test]
+    fn sqlite_query_plan_builds_tree() {
+        let result = make_result(
+            &["id", "parent", "notused", "detail"],
+            &[
+                &["0", "0", "0", "SCAN users"],
+                &["1", "0", "0", "SEARCH orders USING INDEX idx_user"],
+                &["2", "1", "0", "USE TEMP B-TREE FOR ORDER BY"],
+            ],
+        );
+        let nodes = parse_explain_sqlite(&result);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].operation, "SCAN users");
+        assert_eq!(nodes[0].children.len(), 1);
+        assert_eq!(nodes[0].children[0].operation, "SEARCH orders USING INDEX idx_user");
+        assert_eq!(nodes[0].children[0].children[0].operation, "USE TEMP B-TREE FOR ORDER BY");
+    }
+
+    #[test]
+    fn mysql_tabular_explain_is_parsed() {
+        let result = make_result(
+            &["id", "select_type", "table", "type", "key", "rows", "Extra"],
+            &[&["1", "SIMPLE", "users", "ALL", "NULL", "100", "Using where"]],
+        );
+        let nodes = parse_explain_mysql(&result);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].operation, "users (ALL)");
+        assert_eq!(nodes[0].rows.as_deref(), Some("100"));
+        assert!(nodes[0].detail.contains("Using where"));
+    }
 }

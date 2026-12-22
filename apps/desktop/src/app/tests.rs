@@ -1977,3 +1977,75 @@ EXECUTE stmt5;"#;
         assert!(out.contains("$nin:"), "{out}");
         assert!(out.trim_end().ends_with("])"), "{out}");
     }
+
+    #[test]
+    fn drop_index_uses_dialect_specific_syntax() {
+        let table = TableRef {
+            connection_id: "c".into(),
+            database: Some("db".into()),
+            schema: Some("public".into()),
+            table: "users".into(),
+            is_view: false,
+        };
+        let existing = vec![ExistingIndex {
+            name: "idx_email".into(),
+            columns: vec!["email".into()],
+            unique: false,
+            kind: String::new(),
+            method: String::new(),
+        }];
+        let deleted: BTreeSet<usize> = std::iter::once(0usize).collect();
+        let pg = generate_index_sql(&table, &existing, &deleted, &[], DatabaseKind::Postgres);
+        assert_eq!(pg, "DROP INDEX \"public\".\"idx_email\";\n");
+        let sqlite_table = TableRef {
+            connection_id: "c".into(),
+            database: None,
+            schema: None,
+            table: "users".into(),
+            is_view: false,
+        };
+        let sqlite = generate_index_sql(&sqlite_table, &existing, &deleted, &[], DatabaseKind::Sqlite);
+        assert_eq!(sqlite, "DROP INDEX IF EXISTS idx_email;\n");
+        let mysql_table = TableRef {
+            connection_id: "c".into(),
+            database: Some("db".into()),
+            schema: None,
+            table: "users".into(),
+            is_view: false,
+        };
+        let mysql = generate_index_sql(&mysql_table, &existing, &deleted, &[], DatabaseKind::MySql);
+        assert_eq!(mysql, "DROP INDEX `idx_email` ON `users`;\n");
+    }
+
+    #[test]
+    fn multiple_result_sets_expand_into_result_pages() {
+        let mut tab = QueryTabState::new(None);
+        let mut result = QueryResult::empty("");
+        result.message = None;
+        let make_set = |value: &str| {
+            let mut row = BTreeMap::new();
+            row.insert("v".to_string(), QueryCellValue::Text(value.to_string()));
+            core_domain::QueryResultSet {
+                columns: vec!["v".to_string()],
+                rows: vec![row],
+                mongo_types: HashMap::new(),
+            }
+        };
+        result.result_sets = vec![make_set("first"), make_set("second")];
+        let pushed = push_query_result_pages(&mut tab, result, "CALL p()".to_string());
+        assert_eq!(pushed, 2);
+        assert_eq!(tab.multi_results.len(), 2);
+        assert_eq!(tab.selected_result_index, 1);
+        assert_eq!(tab.multi_statements, vec!["CALL p()".to_string(), "CALL p()".to_string()]);
+        let current = tab.result.as_ref().expect("latest result");
+        assert_eq!(current.rows[0].get("v"), Some(&QueryCellValue::Text("second".into())));
+        let first = tab.multi_results[0].as_ref().expect("first result");
+        assert_eq!(first.rows[0].get("v"), Some(&QueryCellValue::Text("first".into())));
+    }
+
+    #[test]
+    fn explain_sqlite_uses_query_plan() {
+        let statements =
+            super::exec::build_explain_statements("SELECT * FROM users", DatabaseKind::Sqlite);
+        assert_eq!(statements, vec!["EXPLAIN QUERY PLAN SELECT * FROM users"]);
+    }

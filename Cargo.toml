@@ -46,7 +46,7 @@ egui_dock = "0.18"
 egui_extras = { version = "0.33", features = ["svg"] }
 muda = "0.16"
 mongodb = "3.2"
-mysql_async = { version = "0.36", features = ["native-tls-tls"] }
+mysql_async = { version = "0.36", features = ["rustls-tls", "ring", "tls12"] }
 parking_lot = "0.12"
 raw-window-handle = "0.6"
 postgres-native-tls = "0.5"
@@ -57,6 +57,7 @@ regex-syntax = "0.8"
 reqwest = { version = "0.12", features = ["json", "stream"], default-features = false }
 rfd = "0.15"
 rust_xlsxwriter = "0.84"
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 rusqlite = { version = "0.37", features = ["bundled", "chrono", "trace"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

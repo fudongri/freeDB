@@ -2,6 +2,9 @@ use async_trait::async_trait;
 use core_domain::{AppResult, ConnectionProfile};
 use i18n::tr;
 
+pub mod transport;
+pub use transport::{Transport, TransportGuard, prepare_transport};
+
 /// 持久化连接句柄——被连接池缓存
 pub enum ConnectionHandle {
     Postgres {
@@ -10,13 +13,16 @@ pub enum ConnectionHandle {
         /// 连接绑定到的数据库。PostgreSQL 连接不能跨库，用于校验调用方
         /// 请求的数据库是否与连接一致，避免把语句静默发到默认库。
         database: String,
+        transport: Option<TransportGuard>,
     },
     MySql {
         conn: mysql_async::Conn,
+        transport: Option<TransportGuard>,
     },
     MongoDb {
         client: mongodb::Client,
         database: Option<String>,
+        transport: Option<TransportGuard>,
     },
     Sqlite {
         conn: std::sync::Arc<tokio::sync::Mutex<rusqlite::Connection>>,

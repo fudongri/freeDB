@@ -56,6 +56,8 @@ pub enum SslMode {
     Disable,
     Prefer,
     Require,
+    VerifyCa,
+    VerifyFull,
 }
 
 impl SslMode {
@@ -64,6 +66,8 @@ impl SslMode {
             Self::Disable => "disable",
             Self::Prefer => "prefer",
             Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
         }
     }
 
@@ -72,9 +76,96 @@ impl SslMode {
             "disable" => Ok(Self::Disable),
             "prefer" => Ok(Self::Prefer),
             "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
             _ => Err(AppError::Validation(format!("unsupported ssl mode: {value}"))),
         }
     }
+}
+
+/// SSH 隧道认证方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SshAuthMethod {
+    Password,
+    PrivateKey,
+    Agent,
+}
+
+impl Default for SshAuthMethod {
+    fn default() -> Self {
+        Self::Password
+    }
+}
+
+impl SshAuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::PrivateKey => "private_key",
+            Self::Agent => "agent",
+        }
+    }
+
+    pub fn from_db_value(value: &str) -> Result<Self, AppError> {
+        match value {
+            "password" => Ok(Self::Password),
+            "private_key" => Ok(Self::PrivateKey),
+            "agent" => Ok(Self::Agent),
+            _ => Err(AppError::Validation(format!("unsupported ssh auth method: {value}"))),
+        }
+    }
+}
+
+/// SSH 隧道配置。密码/私钥口令不落在这里，分别存安全存储。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SshTunnelConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: SshAuthMethod,
+    pub private_key_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyType {
+    Socks5,
+    Http,
+}
+
+impl Default for ProxyType {
+    fn default() -> Self {
+        Self::Socks5
+    }
+}
+
+impl ProxyType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+        }
+    }
+
+    pub fn from_db_value(value: &str) -> Result<Self, AppError> {
+        match value {
+            "socks5" => Ok(Self::Socks5),
+            "http" => Ok(Self::Http),
+            _ => Err(AppError::Validation(format!("unsupported proxy type: {value}"))),
+        }
+    }
+}
+
+/// SOCKS5 / HTTP CONNECT 代理配置。密码不落在这里，存安全存储。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    pub proxy_type: ProxyType,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +184,30 @@ pub struct ConnectionProfileInput {
     pub replica_set: Option<String>,
     pub connection_uri: Option<String>,
     pub file_path: Option<String>,
+    /// SSH 隧道 / 代理 / TLS 配置
+    #[serde(default)]
+    pub ssh_tunnel: Option<SshTunnelConfig>,
+    #[serde(default)]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    pub ssl_ca_cert: Option<String>,
+    #[serde(default)]
+    pub ssl_client_cert: Option<String>,
+    #[serde(default)]
+    pub ssl_client_key: Option<String>,
+    #[serde(default)]
+    pub mongo_auth_source: Option<String>,
+    #[serde(default)]
+    pub mongo_read_preference: Option<String>,
+    /// 以下口令只在内存/表单中出现，持久化时写入安全存储
+    #[serde(skip)]
+    pub ssh_password: Option<String>,
+    #[serde(skip)]
+    pub ssh_passphrase: Option<String>,
+    #[serde(skip)]
+    pub proxy_password: Option<String>,
+    #[serde(skip)]
+    pub ssl_client_key_password: Option<String>,
 }
 
 impl Default for ConnectionProfileInput {
@@ -112,6 +227,17 @@ impl Default for ConnectionProfileInput {
             replica_set: None,
             connection_uri: None,
             file_path: None,
+            ssh_tunnel: None,
+            proxy: None,
+            ssl_ca_cert: None,
+            ssl_client_cert: None,
+            ssl_client_key: None,
+            mongo_auth_source: None,
+            mongo_read_preference: None,
+            ssh_password: None,
+            ssh_passphrase: None,
+            proxy_password: None,
+            ssl_client_key_password: None,
         }
     }
 }
@@ -136,6 +262,29 @@ pub struct ConnectionProfile {
     pub replica_set: Option<String>,
     pub connection_uri: Option<String>,
     pub file_path: Option<String>,
+    #[serde(default)]
+    pub ssh_tunnel: Option<SshTunnelConfig>,
+    #[serde(default)]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    pub ssl_ca_cert: Option<String>,
+    #[serde(default)]
+    pub ssl_client_cert: Option<String>,
+    #[serde(default)]
+    pub ssl_client_key: Option<String>,
+    #[serde(default)]
+    pub mongo_auth_source: Option<String>,
+    #[serde(default)]
+    pub mongo_read_preference: Option<String>,
+    /// 运行期从安全存储加载的口令，不写库、不导出
+    #[serde(skip)]
+    pub ssh_password: Option<String>,
+    #[serde(skip)]
+    pub ssh_passphrase: Option<String>,
+    #[serde(skip)]
+    pub proxy_password: Option<String>,
+    #[serde(skip)]
+    pub ssl_client_key_password: Option<String>,
 }
 
 impl ConnectionProfile {
@@ -160,6 +309,17 @@ impl ConnectionProfile {
             replica_set: input.replica_set,
             connection_uri: input.connection_uri,
             file_path: input.file_path,
+            ssh_tunnel: input.ssh_tunnel,
+            proxy: input.proxy,
+            ssl_ca_cert: input.ssl_ca_cert,
+            ssl_client_cert: input.ssl_client_cert,
+            ssl_client_key: input.ssl_client_key,
+            mongo_auth_source: input.mongo_auth_source,
+            mongo_read_preference: input.mongo_read_preference,
+            ssh_password: input.ssh_password,
+            ssh_passphrase: input.ssh_passphrase,
+            proxy_password: input.proxy_password,
+            ssl_client_key_password: input.ssl_client_key_password,
         }
     }
 }
@@ -379,6 +539,16 @@ pub enum MongoValue {
     RegularExpression,
 }
 
+/// 单个结果集。一条语句可能返回多个结果集（如 MySQL 存储过程），
+/// 用 `QueryResult.result_sets` 携带全部结果集，展示层逐页展开。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QueryResultSet {
+    pub columns: Vec<String>,
+    pub rows: Vec<BTreeMap<String, QueryCellValue>>,
+    #[serde(default)]
+    pub mongo_types: std::collections::HashMap<(usize, String), MongoValue>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,
@@ -393,6 +563,9 @@ pub struct QueryResult {
     /// 不能只返回一句"已切换"却继续打到旧库。
     #[serde(default)]
     pub switched_database: Option<String>,
+    /// 一条语句返回的多个结果集（按顺序），仅当结果集多于一个时填充。
+    #[serde(default)]
+    pub result_sets: Vec<QueryResultSet>,
 }
 
 impl QueryResult {
@@ -405,6 +578,7 @@ impl QueryResult {
             message: Some(message.into()),
             mongo_types: std::collections::HashMap::new(),
             switched_database: None,
+            result_sets: Vec::new(),
         }
     }
 }
@@ -506,17 +680,17 @@ pub struct UiStateValue {
 
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("validation error: {0}")]
+    #[error("{}", i18n::tr!("校验错误: {}", .0))]
     Validation(String),
-    #[error("connection error: {message}")]
+    #[error("{}", i18n::tr!("连接错误: {}", .message))]
     Connection { message: String, transient: bool },
-    #[error("query error: {0}")]
+    #[error("{}", i18n::tr!("查询错误: {}", .0))]
     Query(String),
-    #[error("storage error: {0}")]
+    #[error("{}", i18n::tr!("存储错误: {}", .0))]
     Storage(String),
-    #[error("unsupported feature: {0}")]
+    #[error("{}", i18n::tr!("不支持的功能: {}", .0))]
     Unsupported(String),
-    #[error("not found: {0}")]
+    #[error("{}", i18n::tr!("未找到: {}", .0))]
     NotFound(String),
 }
 

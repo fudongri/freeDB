@@ -33,7 +33,7 @@ async fn run_blocking<T: Send + 'static>(
 fn sqlite_conn(handle: &mut ConnectionHandle) -> AppResult<SharedConn> {
     match handle {
         ConnectionHandle::Sqlite { conn, .. } => Ok(conn.clone()),
-        _ => Err(AppError::Validation("expected sqlite handle".into())),
+        _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 SQLite）").to_string())),
     }
 }
 
@@ -346,6 +346,7 @@ impl DatabaseDriver for SqliteDriver {
             message,
             mongo_types: HashMap::new(),
             switched_database: None,
+            result_sets: Vec::new(),
         })
     }
 
@@ -561,6 +562,7 @@ async fn query_rows(conn: SharedConn, sql: &str) -> AppResult<QueryResult> {
             message: None,
             mongo_types: HashMap::new(),
             switched_database: None,
+            result_sets: Vec::new(),
         }
     })
 }

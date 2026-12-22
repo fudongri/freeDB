@@ -4,9 +4,10 @@ use core_domain::{
     AppError, AppResult, ColumnDefinition, ConnectionProfile, ExplorerNode, ExplorerNodeType,
     QueryCellValue, QueryExecution, QueryResult, SslMode, TableChangeSet, TableDefinition, TableRef,
 };
-use driver_api::{ConnectionHandle, ConnectionProvider, DatabaseDriver};
+use driver_api::{ConnectionHandle, ConnectionProvider, DatabaseDriver, prepare_transport};
+use futures_util::StreamExt;
 use i18n::tr;
-use mysql_async::{prelude::Queryable, Conn, OptsBuilder, Row, SslOpts, Value};
+use mysql_async::{prelude::Queryable, ClientIdentity, Conn, OptsBuilder, Row, SslOpts, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
@@ -21,17 +22,19 @@ impl ConnectionProvider for MySqlDriver {
         password: &str,
         _database: Option<&str>,
     ) -> AppResult<ConnectionHandle> {
-        let conn = open_conn(profile, password, None).await?;
-        Ok(ConnectionHandle::MySql { conn })
+        let transport = prepare_transport(profile).await?;
+        let tunneled = transport.host != profile.host;
+        let conn = open_conn(profile, password, None, &transport.host, transport.port, tunneled).await?;
+        Ok(ConnectionHandle::MySql { conn, transport: transport.guard })
     }
 
     async fn ping(&self, handle: &mut ConnectionHandle) -> AppResult<()> {
         match handle {
-            ConnectionHandle::MySql { conn } => {
+            ConnectionHandle::MySql { conn, .. } => {
                 conn.ping().await.map_err(map_mysql_error)?;
                 Ok(())
             }
-            _ => Err(AppError::Validation("expected mysql handle".into())),
+            _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 MySQL）").to_string())),
         }
     }
 }
@@ -39,9 +42,20 @@ impl ConnectionProvider for MySqlDriver {
 #[async_trait]
 impl DatabaseDriver for MySqlDriver {
     async fn test_connection(&self, profile: &ConnectionProfile, password: &str) -> AppResult<()> {
-        let mut conn = open_conn(profile, password, profile.default_database.as_deref()).await?;
+        let transport = prepare_transport(profile).await?;
+        let tunneled = transport.host != profile.host;
+        let mut conn = open_conn(
+            profile,
+            password,
+            profile.default_database.as_deref(),
+            &transport.host,
+            transport.port,
+            tunneled,
+        )
+        .await?;
         conn.ping().await.map_err(map_mysql_error)?;
         disconnect(conn).await;
+        let _guard = transport.guard;
         Ok(())
     }
 
@@ -83,7 +97,7 @@ impl DatabaseDriver for MySqlDriver {
         let db = parent
             .database
             .as_ref()
-            .ok_or_else(|| AppError::Validation("missing database".into()))?;
+            .ok_or_else(|| AppError::Validation(tr!("缺少数据库").to_string()))?;
         let conn = mysql_conn_mut(handle)?;
         conn.query_drop(format!("USE {}", quote_mysql(db)))
             .await
@@ -154,7 +168,7 @@ impl DatabaseDriver for MySqlDriver {
         let db = table
             .database
             .as_ref()
-            .ok_or_else(|| AppError::Validation("mysql table requires database".into()))?;
+            .ok_or_else(|| AppError::Validation(tr!("MySQL 表操作需要指定数据库").to_string()))?;
         let conn = mysql_conn_mut(handle)?;
         conn.query_drop(format!("USE {}", quote_mysql(db)))
             .await
@@ -267,7 +281,7 @@ impl DatabaseDriver for MySqlDriver {
         let db = routine
             .database
             .as_ref()
-            .ok_or_else(|| AppError::Validation("mysql routine requires database".into()))?;
+            .ok_or_else(|| AppError::Validation(tr!("MySQL 存储过程操作需要指定数据库").to_string()))?;
         let conn = mysql_conn_mut(handle)?;
         conn.query_drop(format!("USE {}", quote_mysql(db)))
             .await
@@ -303,7 +317,7 @@ impl DatabaseDriver for MySqlDriver {
         let db = table
             .database
             .as_ref()
-            .ok_or_else(|| AppError::Validation("mysql table requires database".into()))?;
+            .ok_or_else(|| AppError::Validation(tr!("MySQL 表操作需要指定数据库").to_string()))?;
         let conn = mysql_conn_mut(handle)?;
         conn.query_drop(format!("USE {}", quote_mysql(db)))
             .await
@@ -323,8 +337,8 @@ impl DatabaseDriver for MySqlDriver {
         execution: QueryExecution,
     ) -> AppResult<QueryResult> {
         match handle {
-            ConnectionHandle::MySql { conn } => exec_on_conn(conn, execution).await,
-            _ => Err(AppError::Validation("expected mysql handle".into())),
+            ConnectionHandle::MySql { conn, .. } => exec_on_conn(conn, execution).await,
+            _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 MySQL）").to_string())),
         }
     }
 
@@ -435,7 +449,7 @@ impl DatabaseDriver for MySqlDriver {
         let db = table
             .database
             .as_ref()
-            .ok_or_else(|| AppError::Validation("mysql table requires database".into()))?;
+            .ok_or_else(|| AppError::Validation(tr!("MySQL 表操作需要指定数据库").to_string()))?;
         let conn = mysql_conn_mut(handle)?;
         conn.query_drop(format!("USE {}", quote_mysql(db)))
             .await
@@ -623,54 +637,95 @@ impl DatabaseDriver for MySqlDriver {
 
 // ── helpers ──
 
-fn apply_ssl(builder: OptsBuilder, ssl_mode: SslMode) -> OptsBuilder {
-    match ssl_mode {
-        SslMode::Disable => builder,
-        SslMode::Prefer => builder.ssl_opts(
-            SslOpts::default().with_danger_accept_invalid_certs(true),
-        ),
-        SslMode::Require => builder.ssl_opts(SslOpts::default()),
+fn mysql_conn_mut(handle: &mut ConnectionHandle) -> AppResult<&mut Conn> {
+    match handle {
+        ConnectionHandle::MySql { conn, .. } => Ok(conn),
+        _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 MySQL）").to_string())),
     }
 }
 
-fn mysql_conn_mut(handle: &mut ConnectionHandle) -> AppResult<&mut Conn> {
-    match handle {
-        ConnectionHandle::MySql { conn } => Ok(conn),
-        _ => Err(AppError::Validation("expected mysql handle".into())),
+fn apply_ssl(builder: OptsBuilder, profile: &ConnectionProfile, tunneled: bool) -> AppResult<OptsBuilder> {
+    let ssl_mode = profile.ssl_mode;
+    if ssl_mode == SslMode::Disable {
+        return Ok(builder);
     }
+    let mut ssl = SslOpts::default();
+    match ssl_mode {
+        SslMode::Prefer | SslMode::Require => {
+            ssl = ssl
+                .with_danger_accept_invalid_certs(true)
+                .with_danger_skip_domain_validation(true);
+        }
+        SslMode::VerifyCa => {
+            ssl = ssl.with_danger_skip_domain_validation(true);
+        }
+        SslMode::VerifyFull => {}
+        SslMode::Disable => unreachable!(),
+    }
+    if let Some(ca) = profile.ssl_ca_cert.as_deref().filter(|value| !value.trim().is_empty()) {
+        ssl = ssl.with_root_certs(vec![std::path::PathBuf::from(ca).into()]);
+    }
+    if let Some(identity) = build_client_identity(profile)? {
+        ssl = ssl.with_client_identity(Some(identity));
+    }
+    if tunneled {
+        // 隧道/代理把连接重定向到 127.0.0.1 时，TLS 校验仍使用原始主机名。
+        ssl = ssl.with_danger_tls_hostname_override(Some(profile.host.clone()));
+    }
+    Ok(builder.ssl_opts(ssl))
+}
+
+fn build_client_identity(profile: &ConnectionProfile) -> AppResult<Option<ClientIdentity>> {
+    let Some(cert_path) = profile.ssl_client_cert.as_deref().filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(key_path) = profile.ssl_client_key.as_deref().filter(|value| !value.trim().is_empty()) else {
+        return Err(AppError::connection(tr!(
+            "MySQL 客户端证书需要同时提供 PEM 证书和私钥路径"
+        )));
+    };
+    if profile
+        .ssl_client_key_password
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err(AppError::connection(tr!(
+            "当前 MySQL TLS 实现不支持加密的客户端私钥，请使用未加密 PEM 私钥"
+        )));
+    }
+    Ok(Some(ClientIdentity::new(
+        std::path::PathBuf::from(cert_path).into(),
+        std::path::PathBuf::from(key_path).into(),
+    )))
 }
 
 fn open_conn(
     profile: &ConnectionProfile,
     password: &str,
     database: Option<&str>,
+    host: &str,
+    port: u16,
+    tunneled: bool,
 ) -> impl std::future::Future<Output = AppResult<Conn>> {
     let mut builder = OptsBuilder::default();
     builder = builder
-        .ip_or_hostname(profile.host.clone())
-        .tcp_port(profile.port)
+        .ip_or_hostname(host.to_string())
+        .tcp_port(port)
         .user(Some(profile.username.clone()))
         .pass(Some(password.to_string()));
-    builder = apply_ssl(builder, profile.ssl_mode);
+    let ssl_profile = profile.clone();
     let prefer_fallback = profile.ssl_mode == SslMode::Prefer;
     if let Some(db) = database {
         builder = builder.db_name(Some(db.to_string()));
     }
+    let plain_builder = builder.clone();
     async move {
+        let builder = apply_ssl(builder, &ssl_profile, tunneled)?;
         if prefer_fallback {
-            match Conn::new(builder.clone()).await {
+            match Conn::new(builder).await {
                 Ok(conn) => return Ok(conn),
                 Err(ref e) if is_ssl_error(e) => {
-                    let mut plain = OptsBuilder::default();
-                    plain = plain
-                        .ip_or_hostname(profile.host.clone())
-                        .tcp_port(profile.port)
-                        .user(Some(profile.username.clone()))
-                        .pass(Some(password.to_string()));
-                    if let Some(db) = database {
-                        plain = plain.db_name(Some(db.to_string()));
-                    }
-                    return Conn::new(plain).await.map_err(map_mysql_error);
+                    return Conn::new(plain_builder).await.map_err(map_mysql_error);
                 }
                 Err(e) => return Err(map_mysql_error(e)),
             }
@@ -690,52 +745,79 @@ async fn exec_on_conn(conn: &mut Conn, execution: QueryExecution) -> AppResult<Q
                 .map_err(map_mysql_error)?;
         }
     }
-    // 以结果集列元数据判断是否为查询语句，而不是靠 SQL 前缀：
-    // 前缀判断会漏掉 WITH ... SELECT（CTE），把查询结果读完再丢弃。
-    let mut result_set = conn.query_iter(&sql).await.map_err(map_mysql_error)?;
-    let raw_columns: Vec<String> = result_set
-        .columns_ref()
-        .iter()
-        .map(|c| c.name_str().to_string())
-        .collect();
-
-    if raw_columns.is_empty() {
-        // 无结果集：DML / DDL 等，读完残留的 OK 包后取 affected_rows
-        while result_set.next().await.map_err(map_mysql_error)?.is_some() {}
-        drop(result_set);
-        let affected_rows = conn.affected_rows();
+    let mut query_result = conn.query_iter(&sql).await.map_err(map_mysql_error)?;
+    let mut result_sets: Vec<core_domain::QueryResultSet> = Vec::new();
+    // 逐结果集读取：CALL 存储过程等单条语句可能返回多个结果集，
+    // 每个结果集按自己的列元数据映射，不能只保留最后一个。
+    loop {
+        let set = {
+            let Some(mut stream) = query_result
+                .stream::<Row>()
+                .await
+                .map_err(map_mysql_error)?
+            else {
+                break;
+            };
+            let raw_columns: Vec<String> = stream
+                .columns_ref()
+                .iter()
+                .map(|c| c.name_str().to_string())
+                .collect();
+            let columns = core_domain::unique_column_names(&raw_columns);
+            let mut mapped: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(map_mysql_error)?;
+                let mut m = BTreeMap::new();
+                for (i, col) in columns.iter().enumerate() {
+                    m.insert(
+                        col.clone(),
+                        row.as_ref(i).map(mysql_cell).unwrap_or(QueryCellValue::Null),
+                    );
+                }
+                mapped.push(m);
+            }
+            if columns.is_empty() {
+                None
+            } else {
+                Some(core_domain::QueryResultSet {
+                    columns,
+                    rows: mapped,
+                    mongo_types: HashMap::new(),
+                })
+            }
+        };
+        if let Some(set) = set {
+            result_sets.push(set);
+        }
+    }
+    let affected_rows = Some(query_result.affected_rows());
+    drop(query_result);
+    let elapsed_ms = start.elapsed().as_millis();
+    if result_sets.is_empty() {
         return Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
-            affected_rows: Some(affected_rows),
-            elapsed_ms: start.elapsed().as_millis(),
+            affected_rows,
+            elapsed_ms,
             message: Some(tr!("语句执行成功").to_string()),
             mongo_types: HashMap::new(),
             switched_database: None,
+            result_sets: Vec::new(),
         });
     }
-
-    let columns = core_domain::unique_column_names(&raw_columns);
-    let mut mapped: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
-    while let Some(row) = result_set.next().await.map_err(map_mysql_error)? {
-        let mut m = BTreeMap::new();
-        for (i, col) in columns.iter().enumerate() {
-            m.insert(
-                col.clone(),
-                row.as_ref(i).map(mysql_cell).unwrap_or(QueryCellValue::Null),
-            );
-        }
-        mapped.push(m);
-    }
-    let message = None;
+    let multiple = result_sets.len() > 1;
+    let last = result_sets.last().expect("result_sets is not empty");
+    let columns = last.columns.clone();
+    let rows = last.rows.clone();
     Ok(QueryResult {
         columns,
-        rows: mapped,
+        rows,
         affected_rows: None,
-        elapsed_ms: start.elapsed().as_millis(),
-        message,
+        elapsed_ms,
+        message: None,
         mongo_types: HashMap::new(),
         switched_database: None,
+        result_sets: if multiple { result_sets } else { Vec::new() },
     })
 }
 
@@ -770,6 +852,7 @@ async fn query_rows(conn: &mut Conn, sql: &str) -> AppResult<QueryResult> {
         message: None,
         mongo_types: HashMap::new(),
         switched_database: None,
+        result_sets: Vec::new(),
     })
 }
 

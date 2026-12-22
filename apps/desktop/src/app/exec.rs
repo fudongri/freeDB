@@ -30,6 +30,8 @@ pub(super) fn build_explain_statements(sql: &str, kind: DatabaseKind) -> Vec<Str
                 }
             } else if lower.starts_with("explain") {
                 trimmed.to_string()
+            } else if kind == DatabaseKind::Sqlite {
+                format!("EXPLAIN QUERY PLAN {trimmed}")
             } else {
                 format!("EXPLAIN {trimmed}")
             }

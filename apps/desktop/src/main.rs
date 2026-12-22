@@ -56,7 +56,7 @@ fn main() -> eframe::Result<()> {
     // ---- 原生菜单栏（macOS/Windows 使用 muda，Linux 跳过） ----
     // 菜单在 DesktopApp 首帧 update() 时才挂载到 NSApp，
     // 避免被 winit 事件循环启动时创建的默认菜单覆盖。
-    let (menu_event_rx, native_menu, menu_file, menu_view, menu_settings, menu_tools, menu_slow_query, menu_shortcuts, menu_log, menu_lang, menu_scroll_speed, menu_theme, menu_tab_back, menu_tab_forward, menu_recent_tabs, menu_ai, menu_ai_settings) = if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+    let (menu_event_rx, native_menu, menu_file, menu_view, menu_settings, menu_tools, menu_slow_query, menu_shortcuts, menu_log, menu_lang, menu_scroll_speed, menu_theme, menu_tab_back, menu_tab_forward, menu_recent_tabs, menu_ai, menu_ai_settings, menu_new_connection, menu_new_query, menu_import, menu_export, menu_about, menu_quit) = if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
         let (tx, rx) = mpsc::channel();
         muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
             let _ = tx.send(event);
@@ -64,19 +64,22 @@ fn main() -> eframe::Result<()> {
 
         let menu = muda::Menu::new();
 
+        let mut menu_about: Option<muda::PredefinedMenuItem> = None;
+        let mut menu_quit: Option<muda::PredefinedMenuItem> = None;
         if cfg!(target_os = "macos") {
             let about_meta = muda::AboutMetadata { name: Some("FreeDB".into()), ..muda::from_cargo_metadata!() };
+            let about = muda::PredefinedMenuItem::about(Some(&tr!("关于 FreeDB")), Some(about_meta));
+            let separator = muda::PredefinedMenuItem::separator();
+            let quit = muda::PredefinedMenuItem::quit(Some(&tr!("退出 FreeDB")));
             let app_menu = muda::Submenu::with_items(
                 "FreeDB",
                 true,
-                &[
-                    &muda::PredefinedMenuItem::about(Some(&tr!("关于 FreeDB")), Some(about_meta)),
-                    &muda::PredefinedMenuItem::separator(),
-                    &muda::PredefinedMenuItem::quit(Some(&tr!("退出 FreeDB"))),
-                ],
+                &[&about, &separator, &quit],
             )
             .unwrap();
             menu.append(&app_menu).unwrap();
+            menu_about = Some(about);
+            menu_quit = Some(quit);
         }
 
         let mi_new_conn = muda::MenuItem::with_id("新建连接", &tr!("新建连接"), true, None::<muda::accelerator::Accelerator>);
@@ -129,7 +132,9 @@ fn main() -> eframe::Result<()> {
         settings_menu.append(&mi_scroll_speed).unwrap();
         if !cfg!(target_os = "macos") {
             let about_meta = muda::AboutMetadata { name: Some("FreeDB".into()), ..muda::from_cargo_metadata!() };
-            settings_menu.append(&muda::PredefinedMenuItem::about(Some(&tr!("关于 FreeDB")), Some(about_meta))).unwrap();
+            let about = muda::PredefinedMenuItem::about(Some(&tr!("关于 FreeDB")), Some(about_meta));
+            settings_menu.append(&about).unwrap();
+            menu_about = Some(about);
         }
         menu.append(&settings_menu).unwrap();
 
@@ -145,9 +150,9 @@ fn main() -> eframe::Result<()> {
         ai_menu.append(&mi_ai_settings).unwrap();
         menu.append(&ai_menu).unwrap();
 
-        (Some(rx), Some(menu), Some(file_menu), Some(view_menu), Some(settings_menu), Some(tools_menu), Some(mi_slow_query), Some(mi_shortcuts), Some(mi_log), Some(mi_lang), Some(mi_scroll_speed), Some(theme_submenu), Some(mi_tab_back), Some(mi_tab_forward), Some(mi_recent_tabs), Some(ai_menu), Some(mi_ai_settings))
+        (Some(rx), Some(menu), Some(file_menu), Some(view_menu), Some(settings_menu), Some(tools_menu), Some(mi_slow_query), Some(mi_shortcuts), Some(mi_log), Some(mi_lang), Some(mi_scroll_speed), Some(theme_submenu), Some(mi_tab_back), Some(mi_tab_forward), Some(mi_recent_tabs), Some(ai_menu), Some(mi_ai_settings), Some(mi_new_conn), Some(mi_new_query), Some(mi_import), Some(mi_export), menu_about, menu_quit)
     } else {
-        (None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
     };
 
     let options = eframe::NativeOptions {
@@ -170,7 +175,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             configure_fonts(&cc.egui_ctx);
-            Ok(Box::new(DesktopApp::new(runtime, services, log_buffer, menu_event_rx, native_menu, menu_file, menu_view, menu_settings, menu_tools, menu_slow_query, menu_shortcuts, menu_log, menu_lang, menu_scroll_speed, menu_theme, menu_tab_back, menu_tab_forward, menu_recent_tabs, menu_ai, menu_ai_settings, locale)))
+            Ok(Box::new(DesktopApp::new(runtime, services, log_buffer, menu_event_rx, native_menu, menu_file, menu_view, menu_settings, menu_tools, menu_slow_query, menu_shortcuts, menu_log, menu_lang, menu_scroll_speed, menu_theme, menu_tab_back, menu_tab_forward, menu_recent_tabs, menu_ai, menu_ai_settings, menu_new_connection, menu_new_query, menu_import, menu_export, menu_about, menu_quit, locale)))
         }),
     )
 }

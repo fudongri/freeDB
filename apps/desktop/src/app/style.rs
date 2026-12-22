@@ -1109,6 +1109,28 @@ pub(super) fn set_active_theme_menu(&self, active_id: &str) {
         }
     }
 
+/// 切换语言后按当前主题重建主题子菜单，刷新全部主题项文案。
+pub(super) fn refresh_theme_menu(&self) {
+    let active_id = if self.use_dark_theme {
+        match self.dark_variant {
+            ui_theme::DarkVariant::Standard => "主题_深色",
+            ui_theme::DarkVariant::Cool => "主题_深色_冷调",
+            ui_theme::DarkVariant::Soft => "主题_深色_柔和",
+            ui_theme::DarkVariant::Warm => "主题_深色_暖调",
+            ui_theme::DarkVariant::Layered => "主题_深色_层次",
+        }
+    } else {
+        match self.light_variant {
+            ui_theme::LightVariant::Standard => "主题_浅色",
+            ui_theme::LightVariant::Warm => "主题_浅色_暖调",
+            ui_theme::LightVariant::Cool => "主题_浅色_冷调",
+            ui_theme::LightVariant::EyeCare => "主题_浅色_护眼",
+            ui_theme::LightVariant::SoftGray => "主题_浅色_柔灰",
+        }
+    };
+    self.set_active_theme_menu(active_id);
+}
+
 pub(super) fn toolbar_icon(&mut self, ui: &mut egui::Ui) {
         let icon_size = egui::vec2(26.0, 26.0);
         if self.icon_texture.is_none() {

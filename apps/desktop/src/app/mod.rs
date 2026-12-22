@@ -17,8 +17,8 @@ use i18n::{self, tr, Locale, get_locale, set_locale};
 use metadata_cache::CachedEntry;
 use core_domain::{
     ColumnDefinition, ConnectionProfile, ConnectionProfileInput, DatabaseKind, ExplorerNode,
-    ExplorerNodeType, MongoValue, QueryCellValue, QueryExecution, QueryResult, SavedQueryEntry, SslMode,
-    TableDefinition, TableRef,
+    ExplorerNodeType, MongoValue, ProxyConfig, ProxyType, QueryCellValue, QueryExecution,
+    QueryResult, SavedQueryEntry, SshAuthMethod, SshTunnelConfig, SslMode, TableDefinition, TableRef,
 };
 use regex::Regex;
 const MOD_KEY: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
@@ -331,6 +331,12 @@ pub struct DesktopApp {
     menu_recent_tabs: Option<muda::MenuItem>,
     menu_ai: Option<muda::Submenu>,
     menu_ai_settings: Option<muda::MenuItem>,
+    menu_new_connection: Option<muda::MenuItem>,
+    menu_new_query: Option<muda::MenuItem>,
+    menu_import: Option<muda::MenuItem>,
+    menu_export: Option<muda::MenuItem>,
+    menu_about: Option<muda::PredefinedMenuItem>,
+    menu_quit: Option<muda::PredefinedMenuItem>,
     is_ai_settings_open: bool,
     ai_model_store: AiModelStore,
     ai_settings_form: AiSettingsForm,
@@ -1980,6 +1986,28 @@ struct ConnectionFormState {
     replica_set: String,
     connection_uri: String,
     file_path: String,
+    ssl_ca_cert: String,
+    ssl_client_cert: String,
+    ssl_client_key: String,
+    ssl_client_key_password: String,
+    mongo_auth_source: String,
+    mongo_read_preference: String,
+    ssh_tunnel_enabled: bool,
+    ssh_host: String,
+    ssh_port: String,
+    ssh_username: String,
+    ssh_auth_method: SshAuthMethod,
+    ssh_password: String,
+    ssh_private_key_path: String,
+    ssh_passphrase: String,
+    proxy_enabled: bool,
+    proxy_type: ProxyType,
+    proxy_host: String,
+    proxy_port: String,
+    proxy_username: String,
+    proxy_password: String,
+    advanced_tab: bool,
+    advanced_section: u8,
 }
 
 impl Default for ConnectionFormState {
@@ -1999,6 +2027,28 @@ impl Default for ConnectionFormState {
             replica_set: String::new(),
             connection_uri: String::new(),
             file_path: String::new(),
+            ssl_ca_cert: String::new(),
+            ssl_client_cert: String::new(),
+            ssl_client_key: String::new(),
+            ssl_client_key_password: String::new(),
+            mongo_auth_source: String::new(),
+            mongo_read_preference: String::new(),
+            ssh_tunnel_enabled: false,
+            ssh_host: "127.0.0.1".into(),
+            ssh_port: "22".into(),
+            ssh_username: String::new(),
+            ssh_auth_method: SshAuthMethod::Password,
+            ssh_password: String::new(),
+            ssh_private_key_path: String::new(),
+            ssh_passphrase: String::new(),
+            proxy_enabled: false,
+            proxy_type: ProxyType::Socks5,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: "1080".into(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            advanced_tab: false,
+            advanced_section: 0,
         }
     }
 }
@@ -2118,6 +2168,12 @@ impl DesktopApp {
         menu_recent_tabs: Option<muda::MenuItem>,
         menu_ai: Option<muda::Submenu>,
         menu_ai_settings: Option<muda::MenuItem>,
+        menu_new_connection: Option<muda::MenuItem>,
+        menu_new_query: Option<muda::MenuItem>,
+        menu_import: Option<muda::MenuItem>,
+        menu_export: Option<muda::MenuItem>,
+        menu_about: Option<muda::PredefinedMenuItem>,
+        menu_quit: Option<muda::PredefinedMenuItem>,
         locale: Locale,
     ) -> Self {
         // 加载已保存的语言，优先于系统检测
@@ -2434,6 +2490,12 @@ impl DesktopApp {
             menu_recent_tabs,
             menu_ai,
             menu_ai_settings,
+            menu_new_connection,
+            menu_new_query,
+            menu_import,
+            menu_export,
+            menu_about,
+            menu_quit,
             is_ai_settings_open: false,
             ai_settings_form,
             ai_model_store,
@@ -4819,6 +4881,67 @@ impl ConnectionFormState {
             replica_set: profile.replica_set.clone().unwrap_or_default(),
             connection_uri: profile.connection_uri.clone().unwrap_or_default(),
             file_path: profile.file_path.clone().unwrap_or_default(),
+            ssl_ca_cert: profile.ssl_ca_cert.clone().unwrap_or_default(),
+            ssl_client_cert: profile.ssl_client_cert.clone().unwrap_or_default(),
+            ssl_client_key: profile.ssl_client_key.clone().unwrap_or_default(),
+            ssl_client_key_password: profile.ssl_client_key_password.clone().unwrap_or_default(),
+            mongo_auth_source: profile.mongo_auth_source.clone().unwrap_or_default(),
+            mongo_read_preference: profile
+                .mongo_read_preference
+                .clone()
+                .unwrap_or_default(),
+            ssh_tunnel_enabled: profile.ssh_tunnel.as_ref().is_some_and(|ssh| ssh.enabled),
+            ssh_host: profile
+                .ssh_tunnel
+                .as_ref()
+                .map(|ssh| ssh.host.clone())
+                .unwrap_or_else(|| "127.0.0.1".into()),
+            ssh_port: profile
+                .ssh_tunnel
+                .as_ref()
+                .map(|ssh| ssh.port.to_string())
+                .unwrap_or_else(|| "22".into()),
+            ssh_username: profile
+                .ssh_tunnel
+                .as_ref()
+                .map(|ssh| ssh.username.clone())
+                .unwrap_or_default(),
+            ssh_auth_method: profile
+                .ssh_tunnel
+                .as_ref()
+                .map(|ssh| ssh.auth_method)
+                .unwrap_or(SshAuthMethod::Password),
+            ssh_password: profile.ssh_password.clone().unwrap_or_default(),
+            ssh_private_key_path: profile
+                .ssh_tunnel
+                .as_ref()
+                .map(|ssh| ssh.private_key_path.clone())
+                .unwrap_or_default(),
+            ssh_passphrase: profile.ssh_passphrase.clone().unwrap_or_default(),
+            proxy_enabled: profile.proxy.as_ref().is_some_and(|proxy| proxy.enabled),
+            proxy_type: profile
+                .proxy
+                .as_ref()
+                .map(|proxy| proxy.proxy_type)
+                .unwrap_or(ProxyType::Socks5),
+            proxy_host: profile
+                .proxy
+                .as_ref()
+                .map(|proxy| proxy.host.clone())
+                .unwrap_or_else(|| "127.0.0.1".into()),
+            proxy_port: profile
+                .proxy
+                .as_ref()
+                .map(|proxy| proxy.port.to_string())
+                .unwrap_or_else(|| "1080".into()),
+            proxy_username: profile
+                .proxy
+                .as_ref()
+                .map(|proxy| proxy.username.clone())
+                .unwrap_or_default(),
+            proxy_password: profile.proxy_password.clone().unwrap_or_default(),
+            advanced_tab: false,
+            advanced_section: 0,
         }
     }
 
@@ -4839,6 +4962,30 @@ impl ConnectionFormState {
             replica_set: optional_string(&self.replica_set),
             connection_uri: optional_string(&self.connection_uri),
             file_path: optional_string(&self.file_path),
+            ssh_tunnel: self.ssh_tunnel_enabled.then(|| SshTunnelConfig {
+                enabled: true,
+                host: self.ssh_host.trim().to_string(),
+                port: self.ssh_port.trim().parse::<u16>().unwrap_or(22),
+                username: self.ssh_username.trim().to_string(),
+                auth_method: self.ssh_auth_method,
+                private_key_path: self.ssh_private_key_path.trim().to_string(),
+            }),
+            proxy: self.proxy_enabled.then(|| ProxyConfig {
+                enabled: true,
+                proxy_type: self.proxy_type,
+                host: self.proxy_host.trim().to_string(),
+                port: self.proxy_port.trim().parse::<u16>().unwrap_or(1080),
+                username: self.proxy_username.trim().to_string(),
+            }),
+            ssl_ca_cert: optional_string(&self.ssl_ca_cert),
+            ssl_client_cert: optional_string(&self.ssl_client_cert),
+            ssl_client_key: optional_string(&self.ssl_client_key),
+            mongo_auth_source: optional_string(&self.mongo_auth_source),
+            mongo_read_preference: optional_string(&self.mongo_read_preference),
+            ssh_password: secret_string(&self.ssh_password),
+            ssh_passphrase: secret_string(&self.ssh_passphrase),
+            proxy_password: secret_string(&self.proxy_password),
+            ssl_client_key_password: secret_string(&self.ssl_client_key_password),
         }
     }
 }
@@ -5440,6 +5587,34 @@ fn push_query_result(tab: &mut QueryTabState, mut result: QueryResult, statement
     tab.result = Some(result);
 }
 
+/// 追加语句返回的全部结果集（单结果集时只追加一页），返回新增结果页数。
+fn push_query_result_pages(tab: &mut QueryTabState, mut result: QueryResult, statement: String) -> usize {
+    if result.result_sets.len() <= 1 {
+        push_query_result(tab, result, statement);
+        return 1;
+    }
+    let sets = std::mem::take(&mut result.result_sets);
+    let total = sets.len();
+    let affected_rows = result.affected_rows;
+    let elapsed_ms = result.elapsed_ms;
+    let switched_database = result.switched_database.clone();
+    let message = result.message.clone();
+    for (index, set) in sets.into_iter().enumerate() {
+        let page = QueryResult {
+            columns: set.columns,
+            rows: set.rows,
+            affected_rows,
+            elapsed_ms,
+            message: if index + 1 == total { message.clone() } else { None },
+            mongo_types: set.mongo_types,
+            switched_database: switched_database.clone(),
+            result_sets: Vec::new(),
+        };
+        push_query_result(tab, page, statement.clone());
+    }
+    total
+}
+
 /// 结果页批量关闭的范围（以右键点击的结果页为锚点）
 #[derive(Clone, Copy, PartialEq)]
 enum QueryResultCloseScope {
@@ -5873,6 +6048,15 @@ fn app_visuals(use_dark_theme: bool, dark_variant: ui_theme::DarkVariant, light_
 
 
 
+
+/// 口令类字段保留原始空白，不做 trim。
+fn secret_string(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
 
 fn optional_string(value: &str) -> Option<String> {
     if value.trim().is_empty() {

@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 use core_domain::{
     AppError, AppResult, ColumnDefinition, ConnectionProfile, ExplorerNode, ExplorerNodeType,
-    QueryCellValue, QueryExecution, QueryResult, TableChangeSet, TableDefinition, TableRef,
+    QueryCellValue, QueryExecution, QueryResult, SslMode, TableChangeSet, TableDefinition, TableRef,
 };
-use driver_api::{ConnectionHandle, ConnectionProvider, DatabaseDriver};
+use driver_api::{ConnectionHandle, ConnectionProvider, DatabaseDriver, prepare_transport};
 use futures::stream::TryStreamExt;
 use i18n::tr;
 use mongodb::bson::{doc, Bson, Document};
-use mongodb::options::{ClientOptions, FindOptions, ListCollectionsOptions, SelectionCriteria};
+use mongodb::options::{ClientOptions, FindOptions, ListCollectionsOptions, ReadPreference, SelectionCriteria, ServerAddress, Tls, TlsOptions};
 use mongodb::{Client, IndexModel};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -23,22 +23,29 @@ impl ConnectionProvider for MongoDbDriver {
         password: &str,
         database: Option<&str>,
     ) -> AppResult<ConnectionHandle> {
+        let transport = prepare_transport(profile).await?;
+        let tunneled = transport.host != profile.host;
+        let auth_db = profile
+            .mongo_auth_source
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .or(profile.default_database.as_deref())
+            .unwrap_or("admin");
         let uri = if let Some(ref custom_uri) = profile.connection_uri {
             custom_uri.clone()
         } else {
-            let auth_db = profile.default_database.as_deref().unwrap_or("admin");
             let base = if password.is_empty() {
-                format!("mongodb://{}:{}/", profile.host, profile.port)
+                format!("mongodb://{}:{}/", transport.host, transport.port)
             } else {
                 format!(
                     "mongodb://{}:{}@{}:{}/",
                     urlencoding::encode(&profile.username),
                     urlencoding::encode(password),
-                    profile.host,
-                    profile.port,
+                    transport.host,
+                    transport.port,
                 )
             };
-            let mut params = vec![format!("authSource={}", auth_db)];
+            let mut params = vec![format!("authSource={auth_db}")];
             if let Some(ref rs) = profile.replica_set {
                 if !rs.is_empty() {
                     params.push(format!("replicaSet={}", rs));
@@ -49,13 +56,62 @@ impl ConnectionProvider for MongoDbDriver {
         let mut options = ClientOptions::parse(&uri)
             .await
             .map_err(map_mongo_error)?;
+        if tunneled {
+            // 自定义 URI 里的 hosts 可能是 SRV/多节点；隧道只转发到配置里的目标主机。
+            options.hosts = vec![ServerAddress::Tcp {
+                host: transport.host.clone(),
+                port: Some(transport.port),
+            }];
+        }
+        if let Some(source) = profile
+            .mongo_auth_source
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            if let Some(credential) = options.credential.as_mut() {
+                credential.source = Some(source.to_string());
+            }
+        }
         options.direct_connection = Some(profile.direct_connection);
+        if let Some(preference) = profile
+            .mongo_read_preference
+            .as_deref()
+            .and_then(parse_read_preference)
+        {
+            options.selection_criteria = Some(SelectionCriteria::ReadPreference(preference));
+        }
+        let tls_ca = profile.ssl_ca_cert.as_deref().filter(|value| !value.trim().is_empty()).map(std::path::PathBuf::from);
+        let tls_cert = profile.ssl_client_cert.as_deref().filter(|value| !value.trim().is_empty()).map(std::path::PathBuf::from);
+        match profile.ssl_mode {
+            SslMode::Disable => options.tls = Some(Tls::Disabled),
+            SslMode::Prefer => {}
+            SslMode::Require => {
+                let mut tls = TlsOptions::default();
+                tls.allow_invalid_certificates = Some(true);
+                tls.ca_file_path = tls_ca;
+                tls.cert_key_file_path = tls_cert;
+                options.tls = Some(Tls::Enabled(tls));
+            }
+            SslMode::VerifyCa | SslMode::VerifyFull => {
+                if tunneled {
+                    return Err(AppError::connection(tr!(
+                        "MongoDB 经 SSH/代理连接时无法覆盖 TLS 主机名校验，请关闭隧道/代理或把 TLS 模式设为“必须”"
+                    )));
+                }
+                let mut tls = TlsOptions::default();
+                tls.allow_invalid_certificates = Some(false);
+                tls.ca_file_path = tls_ca;
+                tls.cert_key_file_path = tls_cert;
+                options.tls = Some(Tls::Enabled(tls));
+            }
+        }
         let client = Client::with_options(options).map_err(map_mongo_error)?;
         Ok(ConnectionHandle::MongoDb {
             client,
             database: database
                 .map(|s| s.to_string())
                 .or_else(|| profile.default_database.clone()),
+            transport: transport.guard,
         })
     }
 
@@ -119,7 +175,7 @@ impl DatabaseDriver for MongoDbDriver {
         let db_name = parent
             .database
             .as_ref()
-            .ok_or_else(|| AppError::Validation("missing database".into()))?;
+            .ok_or_else(|| AppError::Validation(tr!("缺少数据库").to_string()))?;
         let (client, _) = mongo_client_db(handle)?;
         let db = client.database(db_name);
         // 用 list_collections() 代替 list_collection_names()，以区分集合和视图
@@ -291,6 +347,7 @@ impl DatabaseDriver for MongoDbDriver {
             message: None,
             mongo_types,
             switched_database: None,
+            result_sets: Vec::new(),
         })
     }
 
@@ -319,6 +376,7 @@ impl DatabaseDriver for MongoDbDriver {
             message: result.3,
             mongo_types: result.4,
             switched_database,
+            result_sets: Vec::new(),
         })
     }
 
@@ -334,17 +392,14 @@ impl DatabaseDriver for MongoDbDriver {
 
     async fn create_database(
         &self,
-        handle: &mut ConnectionHandle,
-        name: &str,
+        _handle: &mut ConnectionHandle,
+        _name: &str,
         _charset: Option<&str>,
         _collation: Option<&str>,
     ) -> AppResult<()> {
-        let (client, _) = mongo_client_db(handle)?;
-        let db = client.database(name);
-        db.create_collection("__placeholder")
-            .await
-            .map_err(map_mongo_error)?;
-        Ok(())
+        Err(AppError::Unsupported(
+            tr!("MongoDB 会在创建集合时自动创建数据库，无法单独创建空数据库").to_string(),
+        ))
     }
 
     async fn rename_database(
@@ -448,6 +503,7 @@ impl DatabaseDriver for MongoDbDriver {
             message: None,
             mongo_types,
             switched_database: None,
+            result_sets: Vec::new(),
         })
     }
 
@@ -776,7 +832,7 @@ async fn execute_mongo_command(
             "distinct" => {
                 // distinct("field", filter)
                 let field = parse_string_arg(&parsed.args)
-                    .ok_or_else(|| AppError::Validation("distinct requires a field name".into()))?;
+                    .ok_or_else(|| AppError::Validation(tr!("distinct 需要指定字段名").to_string()))?;
                 let filter = parse_second_doc_arg(&parsed.args)?;
                 let result = coll
                     .distinct(field, filter)
@@ -1158,8 +1214,8 @@ async fn execute_mongo_command(
                 row.insert("stats".to_string(), QueryCellValue::Text(json));
                 Ok((columns, vec![row], None, None, HashMap::new()))
             }
-            _ => Err(AppError::Query(format!(
-                "unsupported method: {}",
+            _ => Err(AppError::Query(tr!(
+                "不支持的链式方法: {}",
                 parsed.method
             ))),
         };
@@ -1896,13 +1952,24 @@ fn extract_quoted_arg(bytes: &[u8]) -> Option<(String, usize)> {
 
 // ── 辅助函数 ──
 
+fn parse_read_preference(value: &str) -> Option<ReadPreference> {
+    match value.to_ascii_lowercase().as_str() {
+        "primary" => Some(ReadPreference::Primary),
+        "primarypreferred" | "primary_preferred" => Some(ReadPreference::PrimaryPreferred { options: None }),
+        "secondary" => Some(ReadPreference::Secondary { options: None }),
+        "secondarypreferred" | "secondary_preferred" => Some(ReadPreference::SecondaryPreferred { options: None }),
+        "nearest" => Some(ReadPreference::Nearest { options: None }),
+        _ => None,
+    }
+}
+
 fn mongo_client_db(handle: &ConnectionHandle) -> AppResult<(&Client, String)> {
     match handle {
-        ConnectionHandle::MongoDb { client, database } => {
+        ConnectionHandle::MongoDb { client, database, .. } => {
             let db = database.clone().unwrap_or_else(|| "test".to_string());
             Ok((client, db))
         }
-        _ => Err(AppError::Validation("expected mongodb handle".into())),
+        _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 MongoDB）").to_string())),
     }
 }
 

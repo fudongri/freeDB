@@ -2388,7 +2388,7 @@ pub(crate) fn suggestion_kind_label(kind: SuggestionKind) -> String {
     match kind {
         SuggestionKind::Loading => tr!("加载中").to_string(),
         SuggestionKind::Database => tr!("数据库").to_string(),
-        SuggestionKind::Schema => "Schema".to_string(),
+        SuggestionKind::Schema => tr!("模式").to_string(),
         SuggestionKind::Table => tr!("表").to_string(),
         SuggestionKind::View => tr!("视图").to_string(),
         SuggestionKind::Column { parent_table } => {
@@ -2397,7 +2397,7 @@ pub(crate) fn suggestion_kind_label(kind: SuggestionKind) -> String {
         SuggestionKind::Function => tr!("函数").to_string(),
         SuggestionKind::Keyword => tr!("关键字").to_string(),
         SuggestionKind::Snippet => tr!("片段").to_string(),
-        SuggestionKind::MongoKeyword => "Mongo".to_string(),
+        SuggestionKind::MongoKeyword => tr!("Mongo").to_string(),
     }
 }
 

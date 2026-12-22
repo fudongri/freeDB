@@ -247,6 +247,16 @@ pub(super) fn poll_menu_events(&mut self) {
                 }
                 if let Some(m) = &self.menu_scroll_speed { m.set_text(tr!("滚动速度")); }
                 if let Some(m) = &self.menu_theme { m.set_text(tr!("主题")); }
+                if let Some(m) = &self.menu_new_connection { m.set_text(tr!("新建连接")); }
+                if let Some(m) = &self.menu_new_query { m.set_text(tr!("新建查询")); }
+                if let Some(m) = &self.menu_import { m.set_text(tr!("导入配置")); }
+                if let Some(m) = &self.menu_export { m.set_text(tr!("导出配置")); }
+                if let Some(m) = &self.menu_ai { m.set_text(tr!("AI")); }
+                if let Some(m) = &self.menu_ai_settings { m.set_text(tr!("AI 设置...")); }
+                if let Some(m) = &self.menu_about { m.set_text(tr!("关于 FreeDB")); }
+                if let Some(m) = &self.menu_quit { m.set_text(tr!("退出 FreeDB")); }
+                // 主题子项是按创建时语言生成的，切语言后需要重建
+                self.refresh_theme_menu();
                 self.status_message = tr!("已切换为 {}", new_locale.display_name());
                 self.status_level = StatusLevel::Success;
             }
@@ -498,20 +508,27 @@ pub(super) fn poll_background_tasks(&mut self) {
                                     query_tab.executed_statements.push(message.statement.clone());
                                     let elapsed_sec = result.elapsed_ms as f64 / 1000.0;
 
+                                    let elapsed_text = format!("{:.3}s", elapsed_sec);
                                     if result.columns.is_empty() {
                                         // 非查询语句：在消息面板显示
                                         let affected = result.affected_rows.unwrap_or(0);
                                         let msg = format!(
-                                            "{}\n> Affected rows: {}\n> Time: {:.3}s",
-                                            message.statement, affected, elapsed_sec
+                                            "{}\n> {}: {}\n> {}: {}",
+                                            message.statement,
+                                            tr!("受影响行数"),
+                                            affected,
+                                            tr!("耗时"),
+                                            elapsed_text
                                         );
                                         query_tab.messages.push(msg);
                                         query_tab.open_bottom_panel();
                                     } else {
                                         // 查询语句：在消息面板显示 OK，同时保存结果到结果面板
                                         let msg = format!(
-                                            "{}\n> OK\n> Time: {:.3}s",
-                                            message.statement, elapsed_sec
+                                            "{}\n> OK\n> {}: {}",
+                                            message.statement,
+                                            tr!("耗时"),
+                                            elapsed_text
                                         );
                                         query_tab.messages.push(msg);
                                         // 驱动层的提示（行数截断、Mongo 返回条数等）
@@ -534,9 +551,14 @@ pub(super) fn poll_background_tasks(&mut self) {
                                         // MongoDB EXPLAIN 结果只存入 JSON 视图，不加入结果表格
                                         let is_mongo_explain = message.is_explain && db_kind == DatabaseKind::MongoDb;
                                         if !is_mongo_explain {
-                                            // 每次执行追加新的结果页，历史结果保留在标签里，可手动关闭
-                                            push_query_result(query_tab, result, message.statement.clone());
-                                            query_tab.run_result_count += 1;
+                                            // 每次执行追加新的结果页，历史结果保留在标签里，可手动关闭；
+                                            // 单条语句返回多个结果集时逐个展开成结果页
+                                            let pushed = push_query_result_pages(
+                                                query_tab,
+                                                result,
+                                                message.statement.clone(),
+                                            );
+                                            query_tab.run_result_count += pushed;
                                         }
                                         query_tab.open_bottom_panel();
                                     }

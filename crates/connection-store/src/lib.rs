@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use core_domain::{ConnectionProfile, DatabaseKind, SslMode, UiStateValue};
+use core_domain::{ConnectionProfile, DatabaseKind, ProxyConfig, SshTunnelConfig, SslMode, UiStateValue};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{fs, path::PathBuf, sync::Arc};
@@ -35,7 +35,9 @@ impl ConnectionStore {
         let mut statement = connection.prepare(
             "SELECT id, name, kind, group_name, host, port, username, default_database,
                     ssl_mode, sort_order, last_used_at, created_at, updated_at,
-                    direct_connection, replica_set, connection_uri, file_path
+                    direct_connection, replica_set, connection_uri, file_path,
+                    ssh_tunnel_json, proxy_json, ssl_ca_cert, ssl_client_cert,
+                    ssl_client_key, mongo_auth_source, mongo_read_preference
              FROM connection_profiles
              ORDER BY sort_order ASC, name ASC",
         )?;
@@ -47,6 +49,8 @@ impl ConnectionStore {
 
     pub fn save_connection(&self, profile: &ConnectionProfile) -> Result<()> {
         let connection = self.connection.lock();
+        let ssh_json = serde_json::to_string(&profile.ssh_tunnel).unwrap_or_else(|_| "null".into());
+        let proxy_json = serde_json::to_string(&profile.proxy).unwrap_or_else(|_| "null".into());
         let max_order: i64 = connection
             .query_row(
                 "SELECT COALESCE(MAX(sort_order), -1) FROM connection_profiles",
@@ -59,8 +63,10 @@ impl ConnectionStore {
             "INSERT INTO connection_profiles (
                 id, name, kind, group_name, host, port, username, default_database,
                 ssl_mode, sort_order, last_used_at, created_at, updated_at,
-                direct_connection, replica_set, connection_uri, file_path
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                direct_connection, replica_set, connection_uri, file_path,
+                ssh_tunnel_json, proxy_json, ssl_ca_cert, ssl_client_cert,
+                ssl_client_key, mongo_auth_source, mongo_read_preference
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 profile.id,
                 profile.name,
@@ -79,6 +85,13 @@ impl ConnectionStore {
                 profile.replica_set,
                 profile.connection_uri,
                 profile.file_path,
+                ssh_json,
+                proxy_json,
+                profile.ssl_ca_cert,
+                profile.ssl_client_cert,
+                profile.ssl_client_key,
+                profile.mongo_auth_source,
+                profile.mongo_read_preference,
             ],
         )?;
         Ok(())
@@ -86,13 +99,17 @@ impl ConnectionStore {
 
     pub fn update_connection(&self, profile: &ConnectionProfile) -> Result<()> {
         let connection = self.connection.lock();
+        let ssh_json = serde_json::to_string(&profile.ssh_tunnel).unwrap_or_else(|_| "null".into());
+        let proxy_json = serde_json::to_string(&profile.proxy).unwrap_or_else(|_| "null".into());
         connection.execute(
             "UPDATE connection_profiles
              SET name = ?2, kind = ?3, group_name = ?4, host = ?5, port = ?6,
                  username = ?7, default_database = ?8, ssl_mode = ?9,
                  last_used_at = ?10, updated_at = ?11,
                  direct_connection = ?12, replica_set = ?13, connection_uri = ?14,
-                 file_path = ?15
+                 file_path = ?15, ssh_tunnel_json = ?16, proxy_json = ?17,
+                 ssl_ca_cert = ?18, ssl_client_cert = ?19, ssl_client_key = ?20,
+                 mongo_auth_source = ?21, mongo_read_preference = ?22
              WHERE id = ?1",
             params![
                 profile.id,
@@ -110,6 +127,13 @@ impl ConnectionStore {
                 profile.replica_set,
                 profile.connection_uri,
                 profile.file_path,
+                ssh_json,
+                proxy_json,
+                profile.ssl_ca_cert,
+                profile.ssl_client_cert,
+                profile.ssl_client_key,
+                profile.mongo_auth_source,
+                profile.mongo_read_preference,
             ],
         )?;
         Ok(())
@@ -130,7 +154,9 @@ impl ConnectionStore {
             .query_row(
                 "SELECT id, name, kind, group_name, host, port, username, default_database,
                         ssl_mode, sort_order, last_used_at, created_at, updated_at,
-                        direct_connection, replica_set, connection_uri, file_path
+                        direct_connection, replica_set, connection_uri, file_path,
+                        ssh_tunnel_json, proxy_json, ssl_ca_cert, ssl_client_cert,
+                        ssl_client_key, mongo_auth_source, mongo_read_preference
                  FROM connection_profiles WHERE id = ?1",
                 params![connection_id],
                 map_profile,
@@ -192,7 +218,14 @@ impl ConnectionStore {
                 last_used_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                direct_connection INTEGER NOT NULL DEFAULT 0
+                direct_connection INTEGER NOT NULL DEFAULT 0,
+                ssh_tunnel_json TEXT NOT NULL DEFAULT 'null',
+                proxy_json TEXT NOT NULL DEFAULT 'null',
+                ssl_ca_cert TEXT,
+                ssl_client_cert TEXT,
+                ssl_client_key TEXT,
+                mongo_auth_source TEXT,
+                mongo_read_preference TEXT
             );
             CREATE TABLE IF NOT EXISTS ui_state (
                 id TEXT PRIMARY KEY,
@@ -287,6 +320,28 @@ impl ConnectionStore {
                  ALTER TABLE _connection_profiles_new RENAME TO connection_profiles;",
             )?;
             tx.commit()?;
+        }
+        // 新增的网络/TLS 配置列统一在重建后补齐，兼容所有旧库。
+        add_column_if_missing(
+            &connection,
+            "connection_profiles",
+            "ssh_tunnel_json",
+            "ALTER TABLE connection_profiles ADD COLUMN ssh_tunnel_json TEXT NOT NULL DEFAULT 'null'",
+        )?;
+        add_column_if_missing(
+            &connection,
+            "connection_profiles",
+            "proxy_json",
+            "ALTER TABLE connection_profiles ADD COLUMN proxy_json TEXT NOT NULL DEFAULT 'null'",
+        )?;
+        for (column, ddl) in [
+            ("ssl_ca_cert", "ALTER TABLE connection_profiles ADD COLUMN ssl_ca_cert TEXT"),
+            ("ssl_client_cert", "ALTER TABLE connection_profiles ADD COLUMN ssl_client_cert TEXT"),
+            ("ssl_client_key", "ALTER TABLE connection_profiles ADD COLUMN ssl_client_key TEXT"),
+            ("mongo_auth_source", "ALTER TABLE connection_profiles ADD COLUMN mongo_auth_source TEXT"),
+            ("mongo_read_preference", "ALTER TABLE connection_profiles ADD COLUMN mongo_read_preference TEXT"),
+        ] {
+            add_column_if_missing(&connection, "connection_profiles", column, ddl)?;
         }
         Ok(())
     }
@@ -586,6 +641,17 @@ fn map_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfile> {
     let replica_set: Option<String> = row.get(14)?;
     let connection_uri: Option<String> = row.get(15)?;
     let file_path: Option<String> = row.get(16)?;
+    let ssh_tunnel: Option<SshTunnelConfig> = row
+        .get::<_, Option<String>>(17)?
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let proxy: Option<ProxyConfig> = row
+        .get::<_, Option<String>>(18)?
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let ssl_ca_cert: Option<String> = row.get(19)?;
+    let ssl_client_cert: Option<String> = row.get(20)?;
+    let ssl_client_key: Option<String> = row.get(21)?;
+    let mongo_auth_source: Option<String> = row.get(22)?;
+    let mongo_read_preference: Option<String> = row.get(23)?;
 
     Ok(ConnectionProfile {
         id: row.get(0)?,
@@ -606,6 +672,17 @@ fn map_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfile> {
         replica_set,
         connection_uri,
         file_path,
+        ssh_tunnel,
+        proxy,
+        ssl_ca_cert,
+        ssl_client_cert,
+        ssl_client_key,
+        mongo_auth_source,
+        mongo_read_preference,
+        ssh_password: None,
+        ssh_passphrase: None,
+        proxy_password: None,
+        ssl_client_key_password: None,
     })
 }
 

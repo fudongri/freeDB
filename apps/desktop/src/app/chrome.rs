@@ -597,26 +597,29 @@ pub(super) fn render_sidebar(&mut self, ui: &mut egui::Ui, pending_update_action
                                     self.services.connection_status(&connection.id).state,
                                     core_domain::ConnectionState::Connected | core_domain::ConnectionState::Reconnecting
                                 );
-                                let new_db_btn = ui.add_enabled(
-                                    is_connected,
-                                    egui::Button::new(tr!("新建数据库")),
-                                );
-                                if new_db_btn.clicked() {
-                                    let ddl = DdlInputDialog {
-                                        title: tr!("新建数据库").into(),
-                                        placeholder: tr!("数据库名称").into(),
-                                        value: String::new(),
-                                        action: DdlAction::CreateDatabase {
-                                            connection_id: connection.id.clone(),
-                                        },
-                                        confirm_on_enter: false,
-                                        charset: kind.default_charset().to_string(),
-                                        collation: String::new(),
-                                    };
-                                    pending_actions.push(SidebarAction::DdlInput(ddl));
-                                    ui.close();
+                                // MongoDB 数据库随集合创建，SQLite 单文件库，都不提供单独建库入口
+                                if matches!(kind, DatabaseKind::MySql | DatabaseKind::Postgres) {
+                                    let new_db_btn = ui.add_enabled(
+                                        is_connected,
+                                        egui::Button::new(tr!("新建数据库")),
+                                    );
+                                    if new_db_btn.clicked() {
+                                        let ddl = DdlInputDialog {
+                                            title: tr!("新建数据库").into(),
+                                            placeholder: tr!("数据库名称").into(),
+                                            value: String::new(),
+                                            action: DdlAction::CreateDatabase {
+                                                connection_id: connection.id.clone(),
+                                            },
+                                            confirm_on_enter: false,
+                                            charset: kind.default_charset().to_string(),
+                                            collation: String::new(),
+                                        };
+                                        pending_actions.push(SidebarAction::DdlInput(ddl));
+                                        ui.close();
+                                    }
+                                    ui.separator();
                                 }
-                                ui.separator();
                                 if ui.button(tr!("新建查询")).clicked() {
                                     let conn_id = connection.id.clone();
                                     // 同一连接下沿用激活标签页的数据库
@@ -1211,25 +1214,27 @@ pub(super) fn render_node(
                         self.services.connection_status(&node.connection_id).state,
                         core_domain::ConnectionState::Connected | core_domain::ConnectionState::Reconnecting
                     );
-                    let new_db_btn = ui.add_enabled(
-                        is_connected,
-                        egui::Button::new(tr!("新建数据库")),
-                    );
-                    if new_db_btn.clicked() {
-                        actions.push(SidebarAction::DdlInput(DdlInputDialog {
-                            title: tr!("新建数据库").into(),
-                            placeholder: tr!("数据库名称").into(),
-                            value: String::new(),
-                            action: DdlAction::CreateDatabase {
-                                connection_id: node.connection_id.clone(),
-                            },
-                            confirm_on_enter: false,
-                            charset: kind.default_charset().to_string(),
-                            collation: String::new(),
-                        }));
-                        ui.close();
+                    if matches!(kind, DatabaseKind::MySql | DatabaseKind::Postgres) {
+                        let new_db_btn = ui.add_enabled(
+                            is_connected,
+                            egui::Button::new(tr!("新建数据库")),
+                        );
+                        if new_db_btn.clicked() {
+                            actions.push(SidebarAction::DdlInput(DdlInputDialog {
+                                title: tr!("新建数据库").into(),
+                                placeholder: tr!("数据库名称").into(),
+                                value: String::new(),
+                                action: DdlAction::CreateDatabase {
+                                    connection_id: node.connection_id.clone(),
+                                },
+                                confirm_on_enter: false,
+                                charset: kind.default_charset().to_string(),
+                                collation: String::new(),
+                            }));
+                            ui.close();
+                        }
+                        ui.separator();
                     }
-                    ui.separator();
                 }
                 // 数据库、Schema、表、视图节点可新建查询
                 match node.node_type {

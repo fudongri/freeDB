@@ -589,10 +589,10 @@ pub(super) fn render_ai_settings_dialog(&mut self, ctx: &egui::Context) {
                                                 }
                                             }
                                         });
-                                        form_grid_row(ui, "Base URL", |ui| {
+                                        form_grid_row(ui, tr!("服务地址"), |ui| {
                                             ui.add_sized([264.0, 30.0], egui::TextEdit::singleline(&mut form.base_url).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center));
                                         });
-                                        form_grid_row(ui, "API Key", |ui| {
+                                        form_grid_row(ui, tr!("API 密钥"), |ui| {
                                             let api_key_field = if form.show_api_key {
                                                 egui::TextEdit::singleline(&mut form.api_key).margin(egui::Margin::symmetric(10, 4)).vertical_align(egui::Align::Center)
                                             } else {

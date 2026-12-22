@@ -16,7 +16,7 @@ fn truncate_tool_result(mut text: String) -> String {
         end -= 1;
     }
     text.truncate(end);
-    text.push_str("\n…（工具结果过长，已截断）");
+    text.push_str(i18n::tr!("\n…（工具结果过长，已截断）"));
     text
 }
 
@@ -86,7 +86,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_databases".into(),
-            description: "列出当前连接中的所有数据库".into(),
+            description: i18n::tr!("列出当前连接中的所有数据库").into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -95,13 +95,13 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_schemas".into(),
-            description: "列出指定数据库下的所有 schema（模式）".into(),
+            description: i18n::tr!("列出指定数据库下的所有 schema（模式）").into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "database": {
                         "type": "string",
-                        "description": "数据库名称"
+                        "description": i18n::tr!("数据库名称")
                     }
                 },
                 "required": ["database"]
@@ -109,25 +109,25 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_tables".into(),
-            description: "列出指定数据库/schema 下的表和视图，默认最多返回 200 个，可用 offset 翻页".into(),
+            description: i18n::tr!("列出指定数据库/schema 下的表和视图，默认最多返回 200 个，可用 offset 翻页").into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "database": {
                         "type": "string",
-                        "description": "数据库名称（可选）"
+                        "description": i18n::tr!("数据库名称（可选）")
                     },
                     "schema": {
                         "type": "string",
-                        "description": "schema 名称（可选，MySQL 无需传）"
+                        "description": i18n::tr!("schema 名称（可选，MySQL 无需传）")
                     },
                     "offset": {
                         "type": "integer",
-                        "description": "跳过前 N 个表（默认 0）"
+                        "description": i18n::tr!("跳过前 N 个表（默认 0）")
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "最多返回数量（默认 200，最大 1000）"
+                        "description": i18n::tr!("最多返回数量（默认 200，最大 1000）")
                     }
                 },
                 "required": []
@@ -135,21 +135,21 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_table_columns".into(),
-            description: "获取指定表的列定义（表名可为短表名或 schema.table），包括列名、数据类型、是否主键、注释等".into(),
+            description: i18n::tr!("获取指定表的列定义（表名可为短表名或 schema.table），包括列名、数据类型、是否主键、注释等").into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "database": {
                         "type": "string",
-                        "description": "数据库名称（可选）"
+                        "description": i18n::tr!("数据库名称（可选）")
                     },
                     "schema": {
                         "type": "string",
-                        "description": "schema 名称（可选）"
+                        "description": i18n::tr!("schema 名称（可选）")
                     },
                     "table": {
                         "type": "string",
-                        "description": "表名"
+                        "description": i18n::tr!("表名")
                     }
                 },
                 "required": ["table"]
@@ -157,13 +157,13 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_objects".into(),
-            description: "按关键词搜索表名和列名，最多返回 50 条".into(),
+            description: i18n::tr!("按关键词搜索表名和列名，最多返回 50 条").into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "keyword": {
                         "type": "string",
-                        "description": "搜索关键词"
+                        "description": i18n::tr!("搜索关键词")
                     }
                 },
                 "required": ["keyword"]

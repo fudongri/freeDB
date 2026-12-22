@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 core-domain = { path = "../core-domain" }
 i18n = { path = "../i18n" }
+russh.workspace = true
 mongodb.workspace = true
 mysql_async.workspace = true
 rusqlite.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
 tokio-postgres.workspace = true

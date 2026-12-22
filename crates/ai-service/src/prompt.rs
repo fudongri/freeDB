@@ -11,11 +11,10 @@ pub enum AiAction {
 
 /// 构建系统提示词，包含数据库类型和表结构信息
 pub fn system_prompt(db_type: &str, schema_info: &str) -> String {
-    format!(
-        "你是一个数据库专家助手。当前使用的数据库是 {}。\n\
-         以下是相关表/集合的结构信息：\n{}\n\n\
-         请用中文回复。回答要简洁专业。",
-        db_type, schema_info
+    i18n::tr!(
+        "你是一个数据库专家助手。当前使用的数据库是 {}。\n以下是相关表/集合的结构信息：\n{}\n\n请用中文回复。回答要简洁专业。",
+        db_type,
+        schema_info
     )
 }
 
@@ -28,58 +27,41 @@ pub fn build_messages(system: &str, user_prompt: &str) -> Vec<ChatMessage> {
 }
 
 pub fn optimize_prompt(statement: &str) -> String {
-    format!(
-        "请评估以下数据库查询语句，不要无条件重写。\n\
-         - 如果它已经足够简洁合理（没有可避免的全表扫描、索引失效、多余子查询等问题），\
-         直接回答「无需优化」，用一两句话说明理由即可，不要为了凑数编造优化建议。\n\
-         - 只有确实存在可改进之处时，才给出优化后的语句，并说明优化原因和预期效果。\n\n\
-         当前语句：\n{}",
+    i18n::tr!(
+        "请评估以下数据库查询语句，不要无条件重写。\n - 如果它已经足够简洁合理（没有可避免的全表扫描、索引失效、多余子查询等问题），直接回答「无需优化」，用一两句话说明理由即可，不要为了凑数编造优化建议。\n - 只有确实存在可改进之处时，才给出优化后的语句，并说明优化原因和预期效果。\n\n当前语句：\n{}",
         statement
     )
 }
 
 pub fn explain_prompt(statement: &str) -> String {
-    format!(
-        "请解释以下数据库查询语句的含义，用通俗易懂的语言说明：\n\
-         1. 这条语句做了什么\n\
-         2. 查询了哪些表/集合\n\
-         3. 关键条件和逻辑\n\n\
-         语句：\n{}",
+    i18n::tr!(
+        "请解释以下数据库查询语句的含义，用通俗易懂的语言说明：\n1. 这条语句做了什么\n2. 查询了哪些表/集合\n3. 关键条件和逻辑\n\n语句：\n{}",
         statement
     )
 }
 
 pub fn data_quality_prompt(statement: &str, row_count: usize, data_sample: &str) -> String {
-    format!(
-        "请检查以下数据的质量问题，包括但不限于：\n\
-         - 空值/NULL 比例\n\
-         - 重复数据\n\
-         - 异常值\n\
-         - 数据类型不一致\n\
-         - 格式问题\n\n\
-         查询语句：{}\n\
-         数据（前 {} 行）：\n{}",
-        statement, row_count, data_sample
+    i18n::tr!(
+        "请检查以下数据的质量问题，包括但不限于：\n- 空值/NULL 比例\n- 重复数据\n- 异常值\n- 数据类型不一致\n- 格式问题\n\n查询语句：{}\n数据（前 {} 行）：\n{}",
+        statement,
+        row_count,
+        data_sample
     )
 }
 
 pub fn data_analysis_prompt(statement: &str, row_count: usize, data_sample: &str) -> String {
-    format!(
-        "请对以下数据进行分析，提供：\n\
-         1. 数据概览（行数、列数）\n\
-         2. 各列的统计特征\n\
-         3. 关键发现和趋势\n\
-         4. 潜在的业务洞察\n\n\
-         查询语句：{}\n\
-         数据（前 {} 行）：\n{}",
-        statement, row_count, data_sample
+    i18n::tr!(
+        "请对以下数据进行分析，提供：\n1. 数据概览（行数、列数）\n2. 各列的统计特征\n3. 关键发现和趋势\n4. 潜在的业务洞察\n\n查询语句：{}\n数据（前 {} 行）：\n{}",
+        statement,
+        row_count,
+        data_sample
     )
 }
 
 /// 测试连接用的简单提示词
 pub fn test_connection_prompt() -> Vec<ChatMessage> {
     vec![
-        ChatMessage::new(Role::User, "请回复\"连接成功\"两个字。"),
+        ChatMessage::new(Role::User, i18n::tr!("请回复\"连接成功\"两个字。")),
     ]
 }
 

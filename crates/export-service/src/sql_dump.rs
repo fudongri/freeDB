@@ -567,6 +567,7 @@ mod tests {
             message: None,
             mongo_types: HashMap::new(),
             switched_database: None,
+            result_sets: Vec::new(),
         }
     }
 
@@ -651,6 +652,7 @@ mod tests {
             message: None,
             mongo_types: HashMap::new(),
             switched_database: None,
+            result_sets: Vec::new(),
         };
         let table = TableDefinition {
             columns: vec![core_domain::ColumnDefinition {

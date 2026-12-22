@@ -27,6 +27,29 @@ use uuid::Uuid;
 /// 连接 URI 的密文前缀。带此前缀说明是 SecureStore 加密后的值；
 /// 没有前缀的是旧版本明文（读取时自动迁移为密文）。
 const URI_CIPHER_PREFIX: &str = "freedb-enc:v1:";
+const SSH_PASSWORD_KEY: &str = "ssh-password:";
+const SSH_PASSPHRASE_KEY: &str = "ssh-passphrase:";
+const PROXY_PASSWORD_KEY: &str = "proxy-password:";
+const TLS_KEY_PASSWORD_KEY: &str = "tls-key-password:";
+
+/// 表单中输入的附加凭据，不随连接配置落库明文。
+struct InputSecrets {
+    ssh_password: Option<String>,
+    ssh_passphrase: Option<String>,
+    proxy_password: Option<String>,
+    ssl_client_key_password: Option<String>,
+}
+
+impl InputSecrets {
+    fn from_input(input: &ConnectionProfileInput) -> Self {
+        Self {
+            ssh_password: input.ssh_password.clone(),
+            ssh_passphrase: input.ssh_passphrase.clone(),
+            proxy_password: input.proxy_password.clone(),
+            ssl_client_key_password: input.ssl_client_key_password.clone(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppServices {
@@ -63,6 +86,7 @@ impl AppServices {
                 .secure_store
                 .load_password(&profile.id)?
                 .is_some();
+            self.attach_connection_secrets(profile)?;
             if legacy_plaintext {
                 // 旧库里的 URI 是明文（可能内嵌口令），首次读取时顺手迁移成密文。
                 let mut sealed = profile.clone();
@@ -125,6 +149,7 @@ impl AppServices {
         validate_connection_input(&input)?;
         self.ensure_unique_connection_name(&input.name, None)?;
         let password = input.password.clone();
+        let saved_secrets = InputSecrets::from_input(&input);
         let profile = ConnectionProfile::from_input(Uuid::new_v4().to_string(), input);
         if profile.password_saved {
             if let Some(password) = password {
@@ -140,6 +165,7 @@ impl AppServices {
                     .insert(profile.id.clone(), password);
             }
         }
+        self.persist_connection_secrets(&profile.id, &saved_secrets)?;
         let mut stored = profile.clone();
         self.seal_connection_uri(&mut stored)?;
         self.connection_store.save_connection(&stored)?;
@@ -153,6 +179,7 @@ impl AppServices {
     ) -> Result<ConnectionProfile> {
         validate_connection_input(&input)?;
         self.ensure_unique_connection_name(&input.name, Some(connection_id))?;
+        let saved_secrets = InputSecrets::from_input(&input);
         let mut profile = self
             .connection_store
             .get_connection(connection_id)?
@@ -170,6 +197,17 @@ impl AppServices {
         profile.replica_set = input.replica_set;
         profile.connection_uri = input.connection_uri;
         profile.file_path = input.file_path;
+        profile.ssh_tunnel = input.ssh_tunnel;
+        profile.proxy = input.proxy;
+        profile.ssl_ca_cert = input.ssl_ca_cert;
+        profile.ssl_client_cert = input.ssl_client_cert;
+        profile.ssl_client_key = input.ssl_client_key;
+        profile.mongo_auth_source = input.mongo_auth_source;
+        profile.mongo_read_preference = input.mongo_read_preference;
+        profile.ssh_password = input.ssh_password;
+        profile.ssh_passphrase = input.ssh_passphrase;
+        profile.proxy_password = input.proxy_password;
+        profile.ssl_client_key_password = input.ssl_client_key_password;
         profile.updated_at = Utc::now();
 
         if profile.password_saved {
@@ -185,15 +223,21 @@ impl AppServices {
                     .insert(connection_id.to_string(), password);
             }
         }
+        self.persist_connection_secrets(connection_id, &saved_secrets)?;
         let mut stored = profile.clone();
         self.seal_connection_uri(&mut stored)?;
         self.connection_store.update_connection(&stored)?;
+        // 网络/TLS/密码变更后旧连接池不能继续复用，断开让下次连接使用新配置
+        self.session_manager.disconnect_connection(connection_id);
         Ok(profile)
     }
 
     pub fn delete_connection(&self, connection_id: &str) -> Result<()> {
         self.connection_store.delete_connection(connection_id)?;
         self.secure_store.delete_password(connection_id)?;
+        for prefix in [SSH_PASSWORD_KEY, SSH_PASSPHRASE_KEY, PROXY_PASSWORD_KEY, TLS_KEY_PASSWORD_KEY] {
+            let _ = self.secure_store.delete_password(&format!("{prefix}{connection_id}"));
+        }
         self.session_passwords.lock().remove(connection_id);
         self.session_manager.disconnect_connection(connection_id);
         Ok(())
@@ -1104,12 +1148,46 @@ impl AppServices {
         Ok(())
     }
 
+    fn attach_connection_secrets(&self, profile: &mut ConnectionProfile) -> Result<()> {
+        let connection_id = profile.id.clone();
+        let load = |prefix: &str| -> Result<Option<String>> {
+            self.secure_store
+                .load_password(&format!("{prefix}{connection_id}"))
+                .map_err(|error| anyhow!(error))
+        };
+        profile.ssh_password = load(SSH_PASSWORD_KEY)?;
+        profile.ssh_passphrase = load(SSH_PASSPHRASE_KEY)?;
+        profile.proxy_password = load(PROXY_PASSWORD_KEY)?;
+        profile.ssl_client_key_password = load(TLS_KEY_PASSWORD_KEY)?;
+        Ok(())
+    }
+
+    fn persist_connection_secrets(&self, connection_id: &str, secrets: &InputSecrets) -> Result<()> {
+        let items = [
+            (SSH_PASSWORD_KEY, secrets.ssh_password.as_deref()),
+            (SSH_PASSPHRASE_KEY, secrets.ssh_passphrase.as_deref()),
+            (PROXY_PASSWORD_KEY, secrets.proxy_password.as_deref()),
+            (TLS_KEY_PASSWORD_KEY, secrets.ssl_client_key_password.as_deref()),
+        ];
+        for (prefix, value) in items {
+            let key = format!("{prefix}{connection_id}");
+            match value.filter(|text| !text.is_empty()) {
+                Some(text) => self.secure_store.save_password(&key, text)?,
+                None => {
+                    let _ = self.secure_store.delete_password(&key);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn require_connection(&self, connection_id: &str) -> Result<ConnectionProfile> {
         let mut profile = self
             .connection_store
             .get_connection(connection_id)?
             .ok_or_else(|| anyhow!("connection not found"))?;
         self.open_connection_uri(&mut profile);
+        self.attach_connection_secrets(&mut profile)?;
         Ok(profile)
     }
 
@@ -1166,6 +1244,30 @@ impl AppServices {
             }
             if let Some(ref fp) = conn.file_path {
                 write_elem(&mut w, "filePath", fp)?;
+            }
+            // SSH/代理/TLS 配置不含口令，随连接一起导出
+            if let Some(ref ssh) = conn.ssh_tunnel {
+                let json = serde_json::to_string(ssh).unwrap_or_default();
+                write_elem(&mut w, "sshTunnel", &json)?;
+            }
+            if let Some(ref proxy) = conn.proxy {
+                let json = serde_json::to_string(proxy).unwrap_or_default();
+                write_elem(&mut w, "proxy", &json)?;
+            }
+            if let Some(ref ca) = conn.ssl_ca_cert {
+                write_elem(&mut w, "sslCaCert", ca)?;
+            }
+            if let Some(ref cert) = conn.ssl_client_cert {
+                write_elem(&mut w, "sslClientCert", cert)?;
+            }
+            if let Some(ref key) = conn.ssl_client_key {
+                write_elem(&mut w, "sslClientKey", key)?;
+            }
+            if let Some(ref source) = conn.mongo_auth_source {
+                write_elem(&mut w, "mongoAuthSource", source)?;
+            }
+            if let Some(ref pref) = conn.mongo_read_preference {
+                write_elem(&mut w, "mongoReadPreference", pref)?;
             }
             write_end(&mut w, "Connection")?;
         }
@@ -1260,6 +1362,23 @@ impl AppServices {
                     .as_deref()
                     .map(strip_masked_uri_password),
                 file_path: conn.file_path.clone(),
+                ssh_tunnel: conn
+                    .ssh_tunnel
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok()),
+                proxy: conn
+                    .proxy
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok()),
+                ssl_ca_cert: conn.ssl_ca_cert.clone(),
+                ssl_client_cert: conn.ssl_client_cert.clone(),
+                ssl_client_key: conn.ssl_client_key.clone(),
+                mongo_auth_source: conn.mongo_auth_source.clone(),
+                mongo_read_preference: conn.mongo_read_preference.clone(),
+                ssh_password: None,
+                ssh_passphrase: None,
+                proxy_password: None,
+                ssl_client_key_password: None,
             };
             let mut stored = profile;
             self.seal_connection_uri(&mut stored)?;
@@ -1315,6 +1434,27 @@ fn validate_connection_input(input: &ConnectionProfileInput) -> Result<()> {
             }
             if input.username.trim().is_empty() {
                 return Err(anyhow!("{}", tr!("用户名不能为空")));
+            }
+            if let Some(ssh) = input.ssh_tunnel.as_ref().filter(|ssh| ssh.enabled) {
+                if ssh.host.trim().is_empty() {
+                    return Err(anyhow!("{}", tr!("SSH 主机不能为空")));
+                }
+                if ssh.username.trim().is_empty() {
+                    return Err(anyhow!("{}", tr!("SSH 用户名不能为空")));
+                }
+                if ssh.auth_method == core_domain::SshAuthMethod::PrivateKey
+                    && ssh.private_key_path.trim().is_empty()
+                {
+                    return Err(anyhow!("{}", tr!("SSH 私钥文件不能为空")));
+                }
+            }
+            if let Some(proxy) = input.proxy.as_ref().filter(|proxy| proxy.enabled) {
+                if proxy.host.trim().is_empty() {
+                    return Err(anyhow!("{}", tr!("代理主机不能为空")));
+                }
+                if proxy.port == 0 {
+                    return Err(anyhow!("{}", tr!("代理端口必须大于 0")));
+                }
             }
         }
     }
@@ -1530,6 +1670,20 @@ struct ImportConnection {
     connection_uri: Option<String>,
     #[serde(rename = "filePath")]
     file_path: Option<String>,
+    #[serde(rename = "sshTunnel")]
+    ssh_tunnel: Option<String>,
+    #[serde(rename = "proxy")]
+    proxy: Option<String>,
+    #[serde(rename = "sslCaCert")]
+    ssl_ca_cert: Option<String>,
+    #[serde(rename = "sslClientCert")]
+    ssl_client_cert: Option<String>,
+    #[serde(rename = "sslClientKey")]
+    ssl_client_key: Option<String>,
+    #[serde(rename = "mongoAuthSource")]
+    mongo_auth_source: Option<String>,
+    #[serde(rename = "mongoReadPreference")]
+    mongo_read_preference: Option<String>,
 }
 
 #[derive(Deserialize)]

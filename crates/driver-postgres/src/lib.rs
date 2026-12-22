@@ -3,11 +3,10 @@ use core_domain::{
     AppError, AppResult, ColumnDefinition, ConnectionProfile, ExplorerNode, ExplorerNodeType,
     QueryCellValue, QueryExecution, QueryResult, SslMode, TableChangeSet, TableDefinition, TableRef,
 };
-use driver_api::{ConnectionHandle, ConnectionProvider, DatabaseDriver, SchemaSummary};
+use driver_api::{ConnectionHandle, ConnectionProvider, DatabaseDriver, SchemaSummary, prepare_transport};
 use futures_util::TryStreamExt;
 use i18n::tr;
 use native_tls::TlsConnector;
-use postgres_native_tls::MakeTlsConnector;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -16,10 +15,97 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-fn pg_config(profile: &ConnectionProfile, password: &str, database: &str) -> tokio_postgres::Config {
+/// 不使用默认 domain，而是保留原始数据库主机名做 TLS SNI/证书校验；
+/// 这样 SSH 隧道或代理把 TCP 目标改成 127.0.0.1 时 verify-full 仍正确。
+struct PgMakeTls {
+    connector: TlsConnector,
+    domain: String,
+}
+
+impl<S> tokio_postgres::tls::MakeTlsConnect<S> for PgMakeTls
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = postgres_native_tls::TlsStream<S>;
+    type TlsConnect = postgres_native_tls::TlsConnector;
+    type Error = native_tls::Error;
+
+    fn make_tls_connect(&mut self, _domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        Ok(postgres_native_tls::TlsConnector::new(
+            self.connector.clone(),
+            &self.domain,
+        ))
+    }
+}
+
+fn pg_tls_connector(profile: &ConnectionProfile) -> AppResult<TlsConnector> {
+    let mut builder = TlsConnector::builder();
+    match profile.ssl_mode {
+        SslMode::Disable => {
+            return Err(AppError::connection(tr!("SSL 已禁用")));
+        }
+        SslMode::Prefer | SslMode::Require => {
+            builder
+                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true);
+        }
+        SslMode::VerifyCa => {
+            builder.danger_accept_invalid_hostnames(true);
+        }
+        SslMode::VerifyFull => {}
+    }
+    if let Some(ca) = profile.ssl_ca_cert.as_deref().filter(|value| !value.trim().is_empty()) {
+        let bytes = std::fs::read(ca)
+            .map_err(|error| AppError::connection(tr!("读取 CA 证书失败: {}", error)))?;
+        let cert = native_tls::Certificate::from_pem(&bytes)
+            .map_err(|error| AppError::connection(tr!("解析 CA 证书失败: {}", error)))?;
+        builder.add_root_certificate(cert);
+    }
+    if let Some(identity) = load_pg_identity(profile)? {
+        builder.identity(identity);
+    }
+    builder
+        .build()
+        .map_err(|error| AppError::connection(tr!("TLS 初始化失败: {}", error)))
+}
+
+fn load_pg_identity(profile: &ConnectionProfile) -> AppResult<Option<native_tls::Identity>> {
+    let Some(cert_path) = profile.ssl_client_cert.as_deref().filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(key_path) = profile.ssl_client_key.as_deref().filter(|value| !value.trim().is_empty()) else {
+        return Err(AppError::connection(tr!(
+            "PostgreSQL 客户端证书需要同时提供 PEM 证书和私钥路径"
+        )));
+    };
+    let cert_pem = std::fs::read(cert_path)
+        .map_err(|error| AppError::connection(tr!("读取 TLS 客户端证书失败: {}", error)))?;
+    let key_pem = std::fs::read(key_path)
+        .map_err(|error| AppError::connection(tr!("读取 TLS 客户端私钥失败: {}", error)))?;
+    if profile
+        .ssl_client_key_password
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err(AppError::connection(tr!(
+            "当前 PostgreSQL TLS 实现不支持加密的客户端私钥，请使用未加密 PEM 私钥"
+        )));
+    }
+    let identity = native_tls::Identity::from_pkcs8(&cert_pem, &key_pem)
+        .map_err(|error| AppError::connection(tr!("加载客户端证书失败: {}", error)))?;
+    Ok(Some(identity))
+}
+
+fn pg_config(
+    profile: &ConnectionProfile,
+    password: &str,
+    database: &str,
+    host: &str,
+    port: u16,
+) -> tokio_postgres::Config {
     let mut config = tokio_postgres::Config::new();
-    config.host(&profile.host);
-    config.port(profile.port);
+    config.host(host);
+    config.port(port);
     config.user(&profile.username);
     config.password(password);
     config.dbname(database);
@@ -39,23 +125,23 @@ impl ConnectionProvider for PostgresDriver {
         _database: Option<&str>,
     ) -> AppResult<ConnectionHandle> {
         let db = profile.default_database.as_deref().unwrap_or("postgres");
+        let transport = prepare_transport(profile).await?;
         // 逐字段构造连接配置：密码/用户名里出现空格、单引号或 `=` 时，
         // 手工拼接的连接串会连错主机甚至被注入额外参数。
-        let config = pg_config(profile, password, db);
+        let config = pg_config(profile, password, db, &transport.host, transport.port);
         let (client, connection) = match profile.ssl_mode {
             SslMode::Disable => {
-                let (c, conn) = config.connect(NoTls)
-                    .await
-                    .map_err(map_pg_error)?;
+                let (c, conn) = config.connect(NoTls).await.map_err(map_pg_error)?;
                 let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
                 (c, tokio::spawn(h))
             }
             SslMode::Prefer => {
-                let tls = TlsConnector::builder()
-                    .danger_accept_invalid_certs(true)
-                    .build()
-                    .map_err(|e| AppError::connection(format!("TLS init failed: {e}")))?;
-                match config.connect(MakeTlsConnector::new(tls)).await {
+                let tls = pg_tls_connector(profile)?;
+                let make = PgMakeTls {
+                    connector: tls,
+                    domain: profile.host.clone(),
+                };
+                match config.connect(make).await {
                     Ok((c, conn)) => {
                         let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
                         (c, tokio::spawn(h))
@@ -63,9 +149,7 @@ impl ConnectionProvider for PostgresDriver {
                     Err(e) => {
                         let msg = e.to_string().to_ascii_lowercase();
                         if msg.contains("tls") || msg.contains("ssl") {
-                            let (c, conn) = config.connect(NoTls)
-                                .await
-                                .map_err(map_pg_error)?;
+                            let (c, conn) = config.connect(NoTls).await.map_err(map_pg_error)?;
                             let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
                             (c, tokio::spawn(h))
                         } else {
@@ -74,12 +158,13 @@ impl ConnectionProvider for PostgresDriver {
                     }
                 }
             }
-            SslMode::Require => {
-                let tls = TlsConnector::new()
-                    .map_err(|e| AppError::connection(format!("TLS init failed: {e}")))?;
-                let (c, conn) = config.connect(MakeTlsConnector::new(tls))
-                    .await
-                    .map_err(map_pg_error)?;
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+                let tls = pg_tls_connector(profile)?;
+                let make = PgMakeTls {
+                    connector: tls,
+                    domain: profile.host.clone(),
+                };
+                let (c, conn) = config.connect(make).await.map_err(map_pg_error)?;
                 let h: BoxFuture<()> = Box::pin(async move { let _ = conn.await; });
                 (c, tokio::spawn(h))
             }
@@ -88,6 +173,7 @@ impl ConnectionProvider for PostgresDriver {
             client,
             connection,
             database: db.to_string(),
+            transport: transport.guard,
         })
     }
 
@@ -100,7 +186,7 @@ impl ConnectionProvider for PostgresDriver {
                     .map_err(map_pg_error)?;
                 Ok(())
             }
-            _ => Err(AppError::Validation("expected postgres handle".into())),
+            _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 PostgreSQL）").to_string())),
         }
     }
 }
@@ -162,7 +248,7 @@ impl DatabaseDriver for PostgresDriver {
                 let db = parent
                     .database
                     .clone()
-                    .ok_or_else(|| AppError::Validation("missing database".into()))?;
+                    .ok_or_else(|| AppError::Validation(tr!("缺少数据库").to_string()))?;
                 ensure_database(handle, Some(&db))?;
                 let client = pg_client(handle)?;
                 let rows = client
@@ -194,11 +280,11 @@ impl DatabaseDriver for PostgresDriver {
                 let db = parent
                     .database
                     .clone()
-                    .ok_or_else(|| AppError::Validation("missing database".into()))?;
+                    .ok_or_else(|| AppError::Validation(tr!("缺少数据库").to_string()))?;
                 let schema = parent
                     .schema
                     .clone()
-                    .ok_or_else(|| AppError::Validation("missing schema".into()))?;
+                    .ok_or_else(|| AppError::Validation(tr!("缺少 schema").to_string()))?;
                 let client = pg_client(handle)?;
                 let rows = client
                     .query(
@@ -442,7 +528,7 @@ impl DatabaseDriver for PostgresDriver {
             ConnectionHandle::Postgres { client, .. } => {
                 simple_query(client, execution.sql.trim()).await
             }
-            _ => Err(AppError::Validation("expected postgres handle".into())),
+            _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 PostgreSQL）").to_string())),
         }
     }
 
@@ -802,7 +888,7 @@ fn ensure_database(handle: &ConnectionHandle, requested: Option<&str>) -> AppRes
 fn pg_client(handle: &ConnectionHandle) -> AppResult<&Client> {
     match handle {
         ConnectionHandle::Postgres { client, .. } => Ok(client),
-        _ => Err(AppError::Validation("expected postgres handle".into())),
+        _ => Err(AppError::Validation(tr!("连接句柄类型不匹配（需要 PostgreSQL）").to_string())),
     }
 }
 
@@ -812,51 +898,73 @@ async fn simple_query(client: &Client, sql: &str) -> AppResult<QueryResult> {
     let stream = client.simple_query_raw(sql).await.map_err(map_pg_error)?;
     // SimpleQueryStream 不是 Unpin，需要在栈上固定后才能调用 try_next。
     futures_util::pin_mut!(stream);
-    let mut columns: Vec<String> = Vec::new();
-    let mut rows: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
+    let mut result_sets: Vec<core_domain::QueryResultSet> = Vec::new();
+    let mut current_columns: Vec<String> = Vec::new();
+    let mut current_rows: Vec<BTreeMap<String, QueryCellValue>> = Vec::new();
+    let mut in_row_set = false;
     let mut affected_rows = None;
     let mut message = None;
-    let mut result_set_count = 0usize;
     while let Some(item) = stream.try_next().await.map_err(map_pg_error)? {
         match item {
             SimpleQueryMessage::RowDescription(cols) => {
-                // 新结果集开始：换成该结果集的列名并清空行。
-                // 多语句时每个结果集必须按自己的列映射，否则行会错位塞进第一张表。
+                if in_row_set {
+                    result_sets.push(core_domain::QueryResultSet {
+                        columns: std::mem::take(&mut current_columns),
+                        rows: std::mem::take(&mut current_rows),
+                        mongo_types: std::collections::HashMap::new(),
+                    });
+                }
                 let raw: Vec<String> = cols.iter().map(|c| c.name().to_string()).collect();
-                columns = core_domain::unique_column_names(&raw);
-                rows.clear();
-                result_set_count += 1;
+                current_columns = core_domain::unique_column_names(&raw);
+                current_rows.clear();
+                in_row_set = true;
             }
             SimpleQueryMessage::Row(row) => {
                 let mut mapped = BTreeMap::new();
-                for (i, col) in columns.iter().enumerate() {
+                for (i, col) in current_columns.iter().enumerate() {
                     mapped.insert(col.clone(), pg_cell(row.get(i)));
                 }
-                rows.push(mapped);
+                current_rows.push(mapped);
             }
             SimpleQueryMessage::CommandComplete(n) => {
+                if in_row_set {
+                    result_sets.push(core_domain::QueryResultSet {
+                        columns: std::mem::take(&mut current_columns),
+                        rows: std::mem::take(&mut current_rows),
+                        mongo_types: std::collections::HashMap::new(),
+                    });
+                    in_row_set = false;
+                }
                 affected_rows = Some(n);
                 message = Some(tr!("语句执行成功").to_string());
             }
             _ => {}
         }
     }
-    // 多结果集只展示最后一个，追加提示避免用户误以为前几个结果集的数据丢了。
-    if result_set_count > 1 {
-        let hint = tr!("一次执行产生多个结果集，仅显示最后一个").to_string();
-        message = Some(match message {
-            Some(existing) => format!("{existing}\n{hint}"),
-            None => hint,
+    if in_row_set {
+        result_sets.push(core_domain::QueryResultSet {
+            columns: current_columns,
+            rows: current_rows,
+            mongo_types: std::collections::HashMap::new(),
         });
     }
+    let multiple = result_sets.len() > 1;
+    let (columns, rows, extra_sets) = if multiple {
+        let last = result_sets.last().expect("result_sets is not empty");
+        (last.columns.clone(), last.rows.clone(), result_sets)
+    } else {
+        let set = result_sets.pop().unwrap_or_default();
+        (set.columns, set.rows, Vec::new())
+    };
     Ok(QueryResult {
         columns,
         rows,
         affected_rows,
         elapsed_ms: start.elapsed().as_millis(),
         message,
-        mongo_types: HashMap::new(),
+        mongo_types: std::collections::HashMap::new(),
         switched_database: None,
+        result_sets: extra_sets,
     })
 }
 

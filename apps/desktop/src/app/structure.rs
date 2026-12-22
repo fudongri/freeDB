@@ -3338,10 +3338,25 @@ pub(super) fn generate_index_sql(
 
     for &idx in deleted {
         if let Some(idx_def) = existing.get(idx) {
-            stmts.push(format!(
-                "DROP INDEX {} ON {full_table}",
-                q(&idx_def.name)
-            ));
+            let stmt = match db_kind {
+                DatabaseKind::MySql => format!("DROP INDEX {} ON {full_table}", q(&idx_def.name)),
+                DatabaseKind::Postgres | DatabaseKind::Sqlite => {
+                    // PostgreSQL / SQLite 不支持 MySQL 的 `DROP INDEX ... ON table`
+                    let qualified = match table.schema.as_deref() {
+                        Some(schema) if !schema.is_empty() => {
+                            format!("{}.{}", q(schema), q(&idx_def.name))
+                        }
+                        _ => q(&idx_def.name),
+                    };
+                    if db_kind == DatabaseKind::Sqlite {
+                        format!("DROP INDEX IF EXISTS {qualified}")
+                    } else {
+                        format!("DROP INDEX {qualified}")
+                    }
+                }
+                DatabaseKind::MongoDb => unreachable!("MongoDB 索引由 generate_mongo_index_cmd 处理"),
+            };
+            stmts.push(stmt);
         }
     }
     for idx in new_indexes {
