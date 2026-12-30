@@ -282,6 +282,7 @@ pub struct DesktopApp {
     sidebar_locate_node: Option<String>,   // pending 滚动目标节点 ID（⊕ 定位）
     pending_node_children: Vec<Receiver<NodeChildrenResult>>,
     ddl_input_dialog: Option<DdlInputDialog>,
+    config_passphrase_dialog: Option<ConfigPassphraseDialog>,
     ddl_pending_delete: Option<DdlPendingDelete>,
     ddl_pending_action: Option<(String, DdlAction, Receiver<Result<(), String>>)>,
     pending_delete_connection: Option<(String, bool)>,
@@ -1918,6 +1919,22 @@ struct DdlInputDialog {
     charset: String,
     /// 创建数据库时的排序规则
     collation: String,
+    /// 第二个输入框（MongoDB 创建数据库时填写集合名）
+    second_placeholder: String,
+    second_value: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigPassphraseMode {
+    Export,
+    Import,
+}
+
+#[derive(Clone)]
+struct ConfigPassphraseDialog {
+    mode: ConfigPassphraseMode,
+    path: std::path::PathBuf,
+    passphrase: String,
 }
 
 #[derive(Clone)]
@@ -2447,6 +2464,7 @@ impl DesktopApp {
             sidebar_locate_node: None,
             pending_node_children: Vec::new(),
             ddl_input_dialog: None,
+            config_passphrase_dialog: None,
             ddl_pending_delete: None,
             ddl_pending_action: None,
             pending_delete_connection: None,
@@ -4506,6 +4524,7 @@ impl eframe::App for DesktopApp {
         self.render_delete_confirm_dialog(ctx);
         self.render_saved_query_dialog(ctx);
         self.render_ddl_input_dialog(ctx);
+        self.render_config_passphrase_dialog(ctx);
         self.render_ddl_delete_dialog(ctx);
         self.render_delete_connection_dialog(ctx);
         self.render_batch_save_confirm_dialog(ctx);

@@ -36,17 +36,11 @@ pub(super) fn render_toolbar(&mut self, ui: &mut egui::Ui) {
                             .add_filter("FreeDB Config", &["dbx"])
                             .pick_file()
                         {
-                            match self.services.import_config(&path) {
-                                Ok(result) => {
-                                    self.refresh_connections();
-                                    self.status_message = import_result_message(&result);
-                                    self.status_level = StatusLevel::Success;
-                                }
-                                Err(error) => {
-                                    self.status_message = tr!("导入失败: {}", error);
-                                    self.status_level = StatusLevel::Error;
-                                }
-                            }
+                            self.config_passphrase_dialog = Some(ConfigPassphraseDialog {
+                                mode: ConfigPassphraseMode::Import,
+                                path,
+                                passphrase: String::new(),
+                            });
                         }
                         ui.close();
                     }
@@ -55,16 +49,11 @@ pub(super) fn render_toolbar(&mut self, ui: &mut egui::Ui) {
                             .add_filter("FreeDB Config", &["dbx"])
                             .save_file()
                         {
-                            match self.services.export_config(&path) {
-                                Ok(()) => {
-                                    self.status_message = tr!("已导出配置到 {}", path.display());
-                                    self.status_level = StatusLevel::Success;
-                                }
-                                Err(error) => {
-                                    self.status_message = tr!("导出配置失败: {}", error);
-                                    self.status_level = StatusLevel::Error;
-                                }
-                            }
+                            self.config_passphrase_dialog = Some(ConfigPassphraseDialog {
+                                mode: ConfigPassphraseMode::Export,
+                                path,
+                                passphrase: String::new(),
+                            });
                         }
                         ui.close();
                     }
@@ -598,7 +587,7 @@ pub(super) fn render_sidebar(&mut self, ui: &mut egui::Ui, pending_update_action
                                     core_domain::ConnectionState::Connected | core_domain::ConnectionState::Reconnecting
                                 );
                                 // MongoDB 数据库随集合创建，SQLite 单文件库，都不提供单独建库入口
-                                if matches!(kind, DatabaseKind::MySql | DatabaseKind::Postgres) {
+                                if matches!(kind, DatabaseKind::MySql | DatabaseKind::Postgres | DatabaseKind::MongoDb) {
                                     let new_db_btn = ui.add_enabled(
                                         is_connected,
                                         egui::Button::new(tr!("新建数据库")),
@@ -614,6 +603,8 @@ pub(super) fn render_sidebar(&mut self, ui: &mut egui::Ui, pending_update_action
                                             confirm_on_enter: false,
                                             charset: kind.default_charset().to_string(),
                                             collation: String::new(),
+                                            second_placeholder: if kind == DatabaseKind::MongoDb { tr!("集合名称").into() } else { String::new() },
+                                            second_value: String::new(),
                                         };
                                         pending_actions.push(SidebarAction::DdlInput(ddl));
                                         ui.close();
@@ -1214,7 +1205,7 @@ pub(super) fn render_node(
                         self.services.connection_status(&node.connection_id).state,
                         core_domain::ConnectionState::Connected | core_domain::ConnectionState::Reconnecting
                     );
-                    if matches!(kind, DatabaseKind::MySql | DatabaseKind::Postgres) {
+                    if matches!(kind, DatabaseKind::MySql | DatabaseKind::Postgres | DatabaseKind::MongoDb) {
                         let new_db_btn = ui.add_enabled(
                             is_connected,
                             egui::Button::new(tr!("新建数据库")),
@@ -1230,6 +1221,8 @@ pub(super) fn render_node(
                                 confirm_on_enter: false,
                                 charset: kind.default_charset().to_string(),
                                 collation: String::new(),
+                                second_placeholder: if kind == DatabaseKind::MongoDb { tr!("集合名称").into() } else { String::new() },
+                                second_value: String::new(),
                             }));
                             ui.close();
                         }
@@ -1292,6 +1285,8 @@ pub(super) fn render_node(
                                         confirm_on_enter: false,
                                         charset: String::new(),
                                         collation: String::new(),
+                                        second_placeholder: String::new(),
+                                        second_value: String::new(),
                                     }));
                                     ui.close();
                                 }
@@ -1307,6 +1302,8 @@ pub(super) fn render_node(
                                         confirm_on_enter: false,
                                         charset: String::new(),
                                         collation: String::new(),
+                                        second_placeholder: String::new(),
+                                        second_value: String::new(),
                                     }));
                                     ui.close();
                                 }
@@ -1400,6 +1397,8 @@ pub(super) fn render_node(
                                     confirm_on_enter: false,
                                     charset: String::new(),
                                     collation: String::new(),
+                                    second_placeholder: String::new(),
+                                    second_value: String::new(),
                                 }));
                                 ui.close();
                             }

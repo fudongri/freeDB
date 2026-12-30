@@ -179,33 +179,22 @@ pub(super) fn poll_menu_events(&mut self) {
                     .add_filter("FreeDB Config", &["dbx"])
                     .pick_file()
                 {
-                    match self.services.import_config(&path) {
-                        Ok(result) => {
-                            self.refresh_connections();
-                            self.status_message = import_result_message(&result);
-                            self.status_level = StatusLevel::Success;
-                        }
-                        Err(error) => {
-                            self.status_message = tr!("导入失败: {}", error);
-                            self.status_level = StatusLevel::Error;
-                        }
-                    }
+                    self.config_passphrase_dialog = Some(ConfigPassphraseDialog {
+                        mode: ConfigPassphraseMode::Import,
+                        path,
+                        passphrase: String::new(),
+                    });
                 }
             } else if event.id == "导出配置" {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("FreeDB Config", &["dbx"])
                     .save_file()
                 {
-                    match self.services.export_config(&path) {
-                        Ok(()) => {
-                            self.status_message = tr!("已导出配置到 {}", path.display());
-                            self.status_level = StatusLevel::Success;
-                        }
-                        Err(error) => {
-                            self.status_message = tr!("导出配置失败: {}", error);
-                            self.status_level = StatusLevel::Error;
-                        }
-                    }
+                    self.config_passphrase_dialog = Some(ConfigPassphraseDialog {
+                        mode: ConfigPassphraseMode::Export,
+                        path,
+                        passphrase: String::new(),
+                    });
                 }
             } else if event.id == "AI 设置" {
                 self.ai_settings_editing_index = self.ai_model_store.active_index;
@@ -2380,7 +2369,7 @@ pub(super) fn poll_query_batch_save(&mut self) {
         }
     }
 
-pub(super) fn spawn_ddl_action(&mut self, action: DdlAction, name: String, charset: String, collation: String) {
+pub(super) fn spawn_ddl_action(&mut self, action: DdlAction, name: String, charset: String, collation: String, second_value: String) {
         let conn_id = match &action {
             DdlAction::CreateDatabase { connection_id }
             | DdlAction::RenameDatabase { connection_id, .. }
@@ -2394,6 +2383,7 @@ pub(super) fn spawn_ddl_action(&mut self, action: DdlAction, name: String, chars
             | DdlAction::CopyTable { connection_id, .. }
             | DdlAction::DropRoutine { connection_id, .. } => connection_id.clone(),
         };
+        let kind = self.database_kind_for_connection(&conn_id);
         let services = self.services.clone();
         let handle = self.runtime.handle().clone();
         let (sender, receiver) = mpsc::channel();
@@ -2401,6 +2391,27 @@ pub(super) fn spawn_ddl_action(&mut self, action: DdlAction, name: String, chars
 
         handle.spawn(async move {
             let result = match action {
+                DdlAction::CreateDatabase { connection_id } if kind == DatabaseKind::MongoDb => {
+                    let collection = second_value.trim().to_string();
+                    if collection.is_empty() {
+                        Err(core_domain::AppError::Validation(
+                            tr!("MongoDB 创建数据库需要指定集合名称").into(),
+                        )
+                        .into())
+                    } else {
+                        // MongoDB 数据库只能通过创建集合落地；在目标库上创建用户指定的集合。
+                        let quoted = serde_json::to_string(&collection)
+                            .unwrap_or_else(|_| format!("\"{}\"", collection.replace('\"', "\\\"")));
+                        services
+                            .execute_sql_no_history(core_domain::QueryExecution {
+                                connection_id,
+                                database: Some(name),
+                                sql: format!("db.createCollection({quoted})"),
+                            })
+                            .await
+                            .map(|_| ())
+                    }
+                }
                 DdlAction::CreateDatabase { connection_id } => {
                     let cs = if charset.is_empty() { None } else { Some(charset.as_str()) };
                     let col = if collation.is_empty() { None } else { Some(collation.as_str()) };

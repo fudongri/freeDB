@@ -1715,7 +1715,7 @@ pub(super) fn prepare_batch_save_data(&self) -> (Option<BatchSaveData>, AppServi
             is_view: matches!(node.node_type, ExplorerNodeType::View),
             kind: self.database_kind_for_connection(&node.connection_id),
         };
-        self.spawn_ddl_action(action, String::new(), String::new(), String::new());
+        self.spawn_ddl_action(action, String::new(), String::new(), String::new(), String::new());
     }
 
     pub(super) fn execute_create_table(&mut self) {

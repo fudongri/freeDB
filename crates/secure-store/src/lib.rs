@@ -278,6 +278,60 @@ impl SecureStore {
     }
 }
 
+const PASSPHRASE_SALT_LEN: usize = 16;
+const PASSPHRASE_ITERATIONS: u32 = 100_000;
+
+/// 用导出密码加密敏感文本，格式 `v1:<hex(salt + nonce + ciphertext)>`。
+/// 与主密钥无关，可在其他机器上凭同一导出密码解密。
+pub fn encrypt_text_with_passphrase(plaintext: &str, passphrase: &str) -> Result<String> {
+    let mut salt = [0u8; PASSPHRASE_SALT_LEN];
+    getrandom::fill(&mut salt).map_err(|error| anyhow!("生成随机盐失败: {error}"))?;
+    let key = derive_passphrase_key(passphrase, &salt);
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|error| anyhow!("生成随机 nonce 失败: {error}"))?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("导出密钥长度非法"))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+        .map_err(|_| anyhow!(tr!("加密失败")))?;
+    let mut result = Vec::with_capacity(PASSPHRASE_SALT_LEN + NONCE_LEN + ciphertext.len());
+    result.extend_from_slice(&salt);
+    result.extend_from_slice(&nonce);
+    result.extend_from_slice(&ciphertext);
+    Ok(format!("v1:{}", hex::encode(result)))
+}
+
+/// 解密 [`encrypt_text_with_passphrase`] 的输出。
+pub fn decrypt_text_with_passphrase(ciphertext: &str, passphrase: &str) -> Result<String> {
+    let encoded = ciphertext
+        .strip_prefix("v1:")
+        .ok_or_else(|| anyhow!("{}", tr!("不支持的导出密码密文格式")))?;
+    let raw = hex::decode(encoded)?;
+    if raw.len() < PASSPHRASE_SALT_LEN + NONCE_LEN + TAG_LEN {
+        anyhow::bail!("{}", tr!("导出密码密文已损坏"));
+    }
+    let (salt, rest) = raw.split_at(PASSPHRASE_SALT_LEN);
+    let (nonce, encrypted) = rest.split_at(NONCE_LEN);
+    let key = derive_passphrase_key(passphrase, salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("导出密钥长度非法"))?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(nonce), encrypted)
+        .map_err(|_| anyhow!("{}", tr!("无法解密导出文件中的密码，请检查导出密码")))?;
+    Ok(String::from_utf8(plain)?)
+}
+
+fn derive_passphrase_key(passphrase: &str, salt: &[u8]) -> [u8; KEY_LEN] {
+    let mut key = [0u8; KEY_LEN];
+    let iterations = std::num::NonZeroU32::new(PASSPHRASE_ITERATIONS).expect("迭代次数必须大于 0");
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        salt,
+        passphrase.as_bytes(),
+        &mut key,
+    );
+    key
+}
+
 /// 用主密钥加密：`[0x02][12B nonce][密文+tag]`。
 /// 敏感文本 → 十六进制密文（供连接 URI 等字段落库使用）。
 fn encode_secret(key: &[u8; KEY_LEN], plaintext: &str) -> Result<String> {
@@ -500,5 +554,18 @@ mod tests {
         other[0] ^= 0xff;
         assert!(decode_secret(&other, &encoded).is_err(), "换密钥必须解密失败");
         assert!(decode_secret(&key, "not-hex").is_err(), "非法密文必须报错");
+    }
+
+    #[test]
+    fn passphrase_roundtrip_and_wrong_passphrase_fails() {
+        let encoded = encrypt_text_with_passphrase("secret-password", "export-pass").unwrap();
+        assert!(encoded.starts_with("v1:"));
+        assert!(!encoded.contains("secret-password"), "密文不能包含明文口令");
+        assert_eq!(
+            decrypt_text_with_passphrase(&encoded, "export-pass").unwrap(),
+            "secret-password"
+        );
+        assert!(decrypt_text_with_passphrase(&encoded, "wrong-pass").is_err());
+        assert!(decrypt_text_with_passphrase("plain-text", "export-pass").is_err());
     }
 }

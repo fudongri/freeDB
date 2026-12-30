@@ -6117,6 +6117,7 @@ dependencies = [
  "hex",
  "i18n",
  "parking_lot",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

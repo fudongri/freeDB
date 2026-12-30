@@ -1394,7 +1394,7 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
 
     pub(super) fn render_ddl_input_dialog(&mut self, ctx: &egui::Context) {
         let colors = &self.theme.colors;
-        let (is_create_db, db_kind, dialog_title, dialog_placeholder, dialog_confirm_on_enter, _dialog_action) = {
+        let (is_create_db, db_kind, dialog_title, dialog_placeholder, dialog_second_placeholder, dialog_confirm_on_enter, _dialog_action) = {
             let Some(ref dialog) = self.ddl_input_dialog else { return };
             let is_create_db = matches!(dialog.action, DdlAction::CreateDatabase { .. });
             let connection_id = match &dialog.action {
@@ -1405,7 +1405,7 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
                 .as_ref()
                 .map(|cid| self.database_kind_for_connection(cid))
                 .unwrap_or(DatabaseKind::MySql);
-            (is_create_db, db_kind, dialog.title.clone(), dialog.placeholder.clone(), dialog.confirm_on_enter, dialog.action.clone())
+            (is_create_db, db_kind, dialog.title.clone(), dialog.placeholder.clone(), dialog.second_placeholder.clone(), dialog.confirm_on_enter, dialog.action.clone())
         };
         let palette = MacDialogPalette::from(&self.theme.colors);
         let _is_dark = ctx.style().visuals.dark_mode;
@@ -1438,6 +1438,7 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
         let mut value = self.ddl_input_dialog.as_ref().map(|d| d.value.clone()).unwrap_or_default();
         let mut charset = self.ddl_input_dialog.as_ref().map(|d| d.charset.clone()).unwrap_or_default();
         let mut collation = self.ddl_input_dialog.as_ref().map(|d| d.collation.clone()).unwrap_or_default();
+        let mut second_value = self.ddl_input_dialog.as_ref().map(|d| d.second_value.clone()).unwrap_or_default();
 
         egui::Area::new("ddl-input-dialog".into())
             .order(egui::Order::Foreground)
@@ -1446,10 +1447,11 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 apply_mac_dialog_style(ui, palette);
                 let show_charset = is_create_db && matches!(db_kind, DatabaseKind::MySql | DatabaseKind::Postgres);
+                let is_mongo_create = is_create_db && db_kind == DatabaseKind::MongoDb;
                 let card_w = if show_charset { 500.0 } else { 360.0 };
                 let header_h = 30.0;
                 let form_h = 30.0;
-                let grid_h = if show_charset { 74.0 } else { 0.0 };
+                let grid_h = if show_charset { 74.0 } else if is_mongo_create { 42.0 } else { 0.0 };
                 let footer_h = 26.0;
                 let card_h = 20.0 + header_h + 12.0 + form_h + 12.0 + grid_h + 12.0 + footer_h + 20.0;
                 let card_rect = egui::Rect::from_center_size(ui.max_rect().center(), egui::vec2(card_w, card_h));
@@ -1605,6 +1607,22 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
                                     });
                             });
                         }
+                        if is_mongo_create && !dialog_second_placeholder.is_empty() {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
+                                let resp = ui.add_sized(
+                                    [ui.available_width(), 30.0],
+                                    TextEdit::singleline(&mut second_value)
+                                        .hint_text(RichText::new(&dialog_second_placeholder).color(ui.visuals().weak_text_color()))
+                                        .font(FontId::new(self.theme.fonts.md, FontFamily::Proportional))
+                                        .margin(egui::Margin::symmetric(10, 4))
+                                        .vertical_align(egui::Align::Center),
+                                );
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    should_confirm = true;
+                                    should_close = true;
+                                }
+                            });
+                        }
                         // 底部操作按钮
                         ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
                             ui.horizontal(|ui| {
@@ -1624,17 +1642,124 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
             });
 
         if backdrop_clicked { should_close = true; }
-        if let Some(ref mut d) = self.ddl_input_dialog { d.confirm_on_enter = true; d.value = value; d.charset = charset; d.collation = collation; }
+        if let Some(ref mut d) = self.ddl_input_dialog { d.confirm_on_enter = true; d.value = value; d.charset = charset; d.collation = collation; d.second_value = second_value; }
 
         if should_confirm {
             if let Some(dialog) = self.ddl_input_dialog.take() {
                 let trimmed = dialog.value.trim().to_string();
-                if !trimmed.is_empty() {
-                    self.spawn_ddl_action(dialog.action, trimmed, dialog.charset, dialog.collation);
+                let second = dialog.second_value.trim().to_string();
+                if !trimmed.is_empty() && (dialog.second_placeholder.is_empty() || !second.is_empty()) {
+                    self.spawn_ddl_action(dialog.action, trimmed, dialog.charset, dialog.collation, second);
                 }
             }
         } else if should_close {
             self.ddl_input_dialog = None;
+        }
+    }
+
+    pub(super) fn render_config_passphrase_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.config_passphrase_dialog.take() else { return; };
+        let palette = MacDialogPalette::from(&self.theme.colors);
+        let title = match dialog.mode {
+            ConfigPassphraseMode::Export => tr!("导出配置"),
+            ConfigPassphraseMode::Import => tr!("导入配置"),
+        };
+        let hint = match dialog.mode {
+            ConfigPassphraseMode::Export => tr!("设置导出密码，用于加密连接口令（至少 1 位）"),
+            ConfigPassphraseMode::Import => tr!("输入导出时设置的密码（文件未加密可留空）"),
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        ctx.input_mut(|input| {
+            if input.key_pressed(egui::Key::Escape) {
+                cancel = true;
+            }
+        });
+        if ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+            confirm = true;
+        }
+        egui::Window::new("config-passphrase-window")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size([420.0, 210.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.window_bg)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(self.theme.colors.radius_xxl)
+                    .inner_margin(egui::Margin::symmetric(20, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.scope(|ui| {
+                    apply_mac_dialog_style(ui, palette);
+                    ui.set_width(380.0);
+                    ui.label(RichText::new(title).size(self.theme.fonts.heading).strong().color(palette.title));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(hint).size(self.theme.fonts.base).color(palette.subtitle));
+                    ui.add_space(10.0);
+                    ui.add_sized(
+                        [380.0, 30.0],
+                        TextEdit::singleline(&mut dialog.passphrase)
+                            .password(true)
+                            .margin(egui::Margin::symmetric(10, 4))
+                            .vertical_align(egui::Align::Center),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if mini_button(ui, tr!("确定"), mini_primary_style(&self.theme.colors, self.theme.fonts.sm)).clicked() {
+                                confirm = true;
+                            }
+                            ui.add_space(8.0);
+                            if mini_button(ui, tr!("取消"), mini_subtle_style(&self.theme.colors, self.theme.fonts.sm)).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+            });
+        if cancel {
+            return;
+        }
+        if confirm {
+            match dialog.mode {
+                ConfigPassphraseMode::Export => {
+                    if dialog.passphrase.trim().is_empty() {
+                        self.config_passphrase_dialog = Some(dialog);
+                        self.status_message = tr!("导出密码不能为空").into();
+                        self.status_level = StatusLevel::Error;
+                        return;
+                    }
+                    match self.services.export_config(&dialog.path, &dialog.passphrase) {
+                        Ok(()) => {
+                            self.status_message = tr!("已导出配置到 {}（密码已加密）", dialog.path.display());
+                            self.status_level = StatusLevel::Success;
+                        }
+                        Err(error) => {
+                            self.status_message = tr!("导出配置失败: {}", error);
+                            self.status_level = StatusLevel::Error;
+                        }
+                    }
+                }
+                ConfigPassphraseMode::Import => {
+                    match self.services.import_config(&dialog.path, &dialog.passphrase) {
+                        Ok(result) => {
+                            self.refresh_connections();
+                            self.status_message = import_result_message(&result);
+                            self.status_level = StatusLevel::Success;
+                        }
+                        Err(error) => {
+                            self.status_message = tr!("导入失败: {}", error);
+                            self.status_level = StatusLevel::Error;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.config_passphrase_dialog = Some(dialog);
         }
     }
 
@@ -1775,14 +1900,14 @@ pub(super) fn render_connection_dialog(&mut self, ctx: &egui::Context) {
                             }
                             _ => continue,
                         };
-                        self.spawn_ddl_action(item_action, String::new(), String::new(), String::new());
+                        self.spawn_ddl_action(item_action, String::new(), String::new(), String::new(), String::new());
                     }
                     // 清空选中状态
                     if let Some(WorkspaceTab::TableSummary(tab)) = self.tabs.get_mut(self.active_tab) {
                         tab.selected_indices.clear();
                     }
                 } else {
-                    self.spawn_ddl_action(pending.action, String::new(), String::new(), String::new());
+                    self.spawn_ddl_action(pending.action, String::new(), String::new(), String::new(), String::new());
                 }
             }
         } else if should_close {

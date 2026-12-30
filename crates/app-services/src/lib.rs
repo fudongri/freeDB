@@ -1208,7 +1208,10 @@ impl AppServices {
         ))
     }
 
-    pub fn export_config(&self, path: &Path) -> Result<()> {
+    pub fn export_config(&self, path: &Path, passphrase: &str) -> Result<()> {
+        if passphrase.trim().is_empty() {
+            return Err(anyhow!("{}", tr!("导出密码不能为空")));
+        }
         let connections = self.list_connections()?;
         let all_queries = self.history_store.list_all_saved_queries(10_000)?;
 
@@ -1218,6 +1221,31 @@ impl AppServices {
 
         // Connections（直接作为 FreeDBConfig 的子元素，不使用包装元素）
         for conn in &connections {
+            // 口令统一放进加密的 secretsEncrypted 字段，不在 XML 中留下明文。
+            let mut secrets = serde_json::Map::new();
+            if let Some(password) = self.secure_store.load_password(&conn.id)? {
+                if !password.is_empty() {
+                    secrets.insert("dbPassword".into(), serde_json::Value::String(password));
+                }
+            }
+            if let Some(password) = conn.ssh_password.clone().filter(|value| !value.is_empty()) {
+                secrets.insert("sshPassword".into(), serde_json::Value::String(password));
+            }
+            if let Some(passphrase) = conn.ssh_passphrase.clone().filter(|value| !value.is_empty()) {
+                secrets.insert("sshPassphrase".into(), serde_json::Value::String(passphrase));
+            }
+            if let Some(password) = conn.proxy_password.clone().filter(|value| !value.is_empty()) {
+                secrets.insert("proxyPassword".into(), serde_json::Value::String(password));
+            }
+            if let Some(password) = conn.ssl_client_key_password.clone().filter(|value| !value.is_empty()) {
+                secrets.insert("sslClientKeyPassword".into(), serde_json::Value::String(password));
+            }
+            if let Some(raw_uri) = conn.connection_uri.as_deref() {
+                if redact_connection_uri(raw_uri) != raw_uri {
+                    secrets.insert("connectionUri".into(), serde_json::Value::String(raw_uri.to_string()));
+                }
+            }
+
             let mut tag = BytesStart::new("Connection");
             tag.push_attribute(("originalId", conn.id.as_str()));
             w.write_event(Event::Start(tag))?;
@@ -1229,7 +1257,11 @@ impl AppServices {
             write_elem(&mut w, "host", &conn.host)?;
             write_elem(&mut w, "port", &conn.port.to_string())?;
             write_elem(&mut w, "username", &conn.username)?;
-            // 不导出密码：导出文件常被共享/上传网盘，而本地密文与本机主密钥同属一份凭据。
+            if !secrets.is_empty() {
+                let json = serde_json::Value::Object(secrets).to_string();
+                let encrypted = secure_store::encrypt_text_with_passphrase(&json, passphrase)?;
+                write_elem(&mut w, "secretsEncrypted", &encrypted)?;
+            }
             if let Some(ref db) = conn.default_database {
                 write_elem(&mut w, "defaultDatabase", db)?;
             }
@@ -1239,7 +1271,7 @@ impl AppServices {
                 write_elem(&mut w, "replicaSet", rs)?;
             }
             if let Some(ref uri) = conn.connection_uri {
-                // URI 里常内嵌口令（mongodb://user:pass@host），导出前打码。
+                // URI 对外打码；完整的含口令 URI 已放入 secretsEncrypted。
                 write_elem(&mut w, "connectionUri", &redact_connection_uri(uri))?;
             }
             if let Some(ref fp) = conn.file_path {
@@ -1288,10 +1320,17 @@ impl AppServices {
 
         let xml = String::from_utf8(w.into_inner().into_inner())
             .map_err(|e| anyhow!("xml encoding error: {e}"))?;
-        write_file_atomically(path, &xml)
+        write_file_atomically(path, &xml)?;
+        // 导出文件含明文口令，限制为仅当前用户可读写。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
-    pub fn import_config(&self, path: &Path) -> Result<ImportResult> {
+    pub fn import_config(&self, path: &Path, passphrase: &str) -> Result<ImportResult> {
         let content = std::fs::read_to_string(path)?;
         let bundle: ConfigBundle = quick_xml::de::from_str(&content)?;
 
@@ -1324,18 +1363,43 @@ impl AppServices {
                 })?,
                 _ => default_port(kind),
             };
-            // 旧版导出的 password 是 base64 密文：能解开的才导入，解不开则丢弃，
-            // 绝不把"看起来像 base64"的字符串当密文或明文猜测。
-            let imported_password = conn
-                .password
+            // 新版导出密码在 secretsEncrypted 中用导出密码加密；passwordPlain 与旧版
+            // base64 密文 password 仅用于兼容旧文件。
+            let secrets = if let Some(encrypted) = conn
+                .secrets_encrypted
                 .as_deref()
-                .and_then(|encoded| {
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-                    self.secure_store
-                        .import_encrypted_password(&new_id, &bytes)
-                        .then_some(())
-                })
-                .is_some();
+                .filter(|value| !value.trim().is_empty())
+            {
+                let json = secure_store::decrypt_text_with_passphrase(encrypted, passphrase)?;
+                Some(serde_json::from_str::<ImportSecrets>(&json).map_err(|_| {
+                    anyhow!("{}", tr!("导出文件中的密码数据格式错误"))
+                })?)
+            } else {
+                None
+            };
+            let plain_password = secrets
+                .as_ref()
+                .and_then(|value| value.db_password.clone())
+                .or_else(|| conn.password_plain.clone())
+                .filter(|value| !value.is_empty());
+            let imported_password = if let Some(password) = plain_password.as_deref() {
+                self.secure_store.save_password(&new_id, password)?;
+                true
+            } else {
+                conn.password
+                    .as_deref()
+                    .and_then(|encoded| {
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+                        self.secure_store
+                            .import_encrypted_password(&new_id, &bytes)
+                            .then_some(())
+                    })
+                    .is_some()
+            };
+            let connection_uri_value = secrets
+                .as_ref()
+                .and_then(|value| value.connection_uri.clone())
+                .or_else(|| conn.connection_uri.clone());
             let profile = ConnectionProfile {
                 id: new_id.clone(),
                 name: conn.name.clone().unwrap_or_default(),
@@ -1357,8 +1421,7 @@ impl AppServices {
                     .map(|s| s == "true")
                     .unwrap_or(false),
                 replica_set: conn.replica_set.clone(),
-                connection_uri: conn
-                    .connection_uri
+                connection_uri: connection_uri_value
                     .as_deref()
                     .map(strip_masked_uri_password),
                 file_path: conn.file_path.clone(),
@@ -1383,6 +1446,24 @@ impl AppServices {
             let mut stored = profile;
             self.seal_connection_uri(&mut stored)?;
             self.connection_store.save_connection(&stored)?;
+            self.persist_connection_secrets(&new_id, &InputSecrets {
+                ssh_password: secrets
+                    .as_ref()
+                    .and_then(|value| value.ssh_password.clone())
+                    .or_else(|| conn.ssh_password.clone()),
+                ssh_passphrase: secrets
+                    .as_ref()
+                    .and_then(|value| value.ssh_passphrase.clone())
+                    .or_else(|| conn.ssh_passphrase.clone()),
+                proxy_password: secrets
+                    .as_ref()
+                    .and_then(|value| value.proxy_password.clone())
+                    .or_else(|| conn.proxy_password.clone()),
+                ssl_client_key_password: secrets
+                    .as_ref()
+                    .and_then(|value| value.ssl_client_key_password.clone())
+                    .or_else(|| conn.ssl_client_key_password.clone()),
+            })?;
             // 记录旧 ID → 新 ID 映射（savedQueries 引用旧 connectionId）
             // 由于导出时 connectionId 是原始 ID，需要通过匹配来映射
             // 这里用顺序索引：第 i 个连接对应原始 ID
@@ -1658,6 +1739,18 @@ struct ImportConnection {
     username: Option<String>,
     #[serde(rename = "password")]
     password: Option<String>,
+    #[serde(rename = "passwordPlain")]
+    password_plain: Option<String>,
+    #[serde(rename = "secretsEncrypted")]
+    secrets_encrypted: Option<String>,
+    #[serde(rename = "sshPassword")]
+    ssh_password: Option<String>,
+    #[serde(rename = "sshPassphrase")]
+    ssh_passphrase: Option<String>,
+    #[serde(rename = "proxyPassword")]
+    proxy_password: Option<String>,
+    #[serde(rename = "sslClientKeyPassword")]
+    ssl_client_key_password: Option<String>,
     #[serde(rename = "defaultDatabase")]
     default_database: Option<String>,
     #[serde(rename = "sslMode")]
@@ -1684,6 +1777,17 @@ struct ImportConnection {
     mongo_auth_source: Option<String>,
     #[serde(rename = "mongoReadPreference")]
     mongo_read_preference: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportSecrets {
+    db_password: Option<String>,
+    ssh_password: Option<String>,
+    ssh_passphrase: Option<String>,
+    proxy_password: Option<String>,
+    ssl_client_key_password: Option<String>,
+    connection_uri: Option<String>,
 }
 
 #[derive(Deserialize)]

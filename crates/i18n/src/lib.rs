@@ -104,7 +104,6 @@ fn en(key: &'static str) -> &'static str {
         "导出配置" => "Export Config",
         "导入成功：新增 {} 个连接，{} 条查询" => "Imported: {} connections, {} queries",
         "导入失败: {}" => "Import failed: {}",
-        "已导出配置到 {}" => "Config exported to {}",
         "导出配置失败: {}" => "Export failed: {}",
         "查看" => "View",
         "设置" => "Settings",
@@ -1227,6 +1226,18 @@ fn en(key: &'static str) -> &'static str {
         "勾选后通过 SOCKS5 / HTTP 代理连接数据库" => "Connect to the database through a SOCKS5 / HTTP proxy",
 
         "PostgreSQL 客户端证书需要同时提供 PEM 证书和私钥路径" => "PostgreSQL client certificates require both PEM certificate and private key paths",
+        "集合名称" => "Collection Name",
+        "MongoDB 创建数据库需要指定集合名称" => "Creating a MongoDB database requires a collection name",
+
+        "不支持的导出密码密文格式" => "Unsupported export password ciphertext format",
+        "导出密码不能为空" => "Export password cannot be empty",
+        "导出密码密文已损坏" => "Export password ciphertext is corrupted",
+        "导出文件中的密码数据格式错误" => "Invalid password data in export file",
+        "已导出配置到 {}（密码已加密）" => "Configuration exported to {} (passwords encrypted)",
+        "无法解密导出文件中的密码，请检查导出密码" => "Cannot decrypt passwords in export file; check the export password",
+        "设置导出密码，用于加密连接口令（至少 1 位）" => "Set an export password to encrypt connection secrets (at least 1 character)",
+        "输入导出时设置的密码（文件未加密可留空）" => "Enter the password set during export (leave empty for unencrypted files)",
+
         _ => key,
     }
 }
